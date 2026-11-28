@@ -14,6 +14,8 @@ import os
 import plistlib
 import re
 import shutil
+import socket
+import threading
 import stat
 import subprocess
 import sys
@@ -21,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 from v2.autostart import (
@@ -812,6 +815,80 @@ class DesktopEntryTest(Base):
         proc = subprocess.run([validator, path], capture_output=True,
                               text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok": true, "base_revision": "main"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class StatusHealthTest(Base):
+    """`is-active` says a process exists; only a request says it serves."""
+
+    def backend(self, **env) -> XdgAutostartBackend:
+        spec = self.spec(env=env or {"PORT": "5007", "HOST": "127.0.0.1"})
+        return XdgAutostartBackend(spec, home=self.home)
+
+    def test_a_serving_coordinator_is_reported_as_reachable(self):
+        server = HTTPServer(("127.0.0.1", 0), _HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        backend = self.backend(PORT=str(port), HOST="127.0.0.1")
+        backend.install()
+        health = backend.status(timeout=2.0)["health"]
+        self.assertIsNotNone(health)
+        self.assertEqual(health["url"], f"http://127.0.0.1:{port}/health")
+        self.assertTrue(health["reachable"])
+        self.assertIn("base_revision", health["detail"])
+
+    def test_a_closed_port_is_reported_as_unreachable(self):
+        # Bound but never listening: the kernel refuses the connection, so the
+        # answer does not depend on a race with a real server starting.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        port = sock.getsockname()[1]
+        backend = self.backend(PORT=str(port))
+        backend.install()
+        health = backend.status()["health"]
+        self.assertFalse(health["reachable"])
+
+    def test_no_port_means_no_claim_rather_than_a_guess(self):
+        backend = self.backend(HOST="127.0.0.1")
+        backend.install()
+        called = []
+        report = backend.status(probe=lambda url, *, timeout: called.append(url))
+        self.assertIsNone(report["health"])
+        self.assertEqual(called, [])
+
+    def test_the_probe_can_be_switched_off(self):
+        backend = self.backend(PORT="5007")
+        backend.install()
+        called = []
+        report = backend.status(probe_health=False,
+                                probe=lambda url, *, timeout: called.append(url))
+        self.assertIsNone(report["health"])
+        self.assertEqual(called, [])
+
+    def test_a_wildcard_bind_is_probed_on_loopback(self):
+        backend = self.backend(PORT="5007", HOST="0.0.0.0")
+        backend.install()
+        seen = []
+        report = backend.status(
+            probe=lambda url, *, timeout: (seen.append(url) or (False, "refused")))
+        self.assertEqual(seen, ["http://127.0.0.1:5007/health"])
+        self.assertEqual(report["health"]["url"], "http://127.0.0.1:5007/health")
 
 
 class RunnerTest(unittest.TestCase):

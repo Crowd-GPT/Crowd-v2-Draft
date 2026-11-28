@@ -465,13 +465,46 @@ class Backend:
             "ok": not errors, "errors": errors, "warnings": warnings,
         }
 
-    def status(self) -> dict:
+    def status(self, *, probe_health: bool = True, timeout: float = 0.5,
+               probe=None) -> dict:
+        """Report the installation, the supervisor's view, and whether it serves.
+
+        ``is-enabled``/``is-active``/``launchctl list`` all answer "did something
+        start", not "can a peer talk to it". A unit that started, crashed its
+        first request or never bound its port looks active to the supervisor and
+        useless to the network, so the report carries a health probe as well.
+        """
         path = self.artifact_path()
         installed = os.path.exists(path)
         answers = []
         for command in self.status_commands() if installed else []:
             answers.append(self.runner.run(command))
-        return self._status_from(installed, answers)
+        report = self._status_from(installed, answers)
+        report["health"] = self._health(probe_health=probe_health,
+                                       timeout=timeout, probe=probe)
+        return report
+
+    def _health(self, *, probe_health: bool, timeout: float,
+                probe) -> Optional[dict]:
+        """One request to the coordinator's own /health, or ``None``.
+
+        ``None`` is not "unhealthy": it means this spec does not say where to
+        ask (no PORT in its environment), and inventing a URL would produce a
+        false negative.
+        """
+        env = self.spec.env or {}
+        port = env.get("PORT")
+        if not probe_health or not port:
+            return None
+        host = env.get("HOST") or "127.0.0.1"
+        # A service bound to every interface is not reachable *at* that address.
+        if host in {"0.0.0.0", "*"}:
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        url = f"http://{host}:{port}/health"
+        reachable, detail = (probe or _http_ok)(url, timeout=timeout)
+        return {"url": url, "reachable": bool(reachable), "detail": detail}
 
     def _status_from(self, installed: bool, answers: list) -> dict:
         return {"backend": self.name, "path": self.artifact_path(),
