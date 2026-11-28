@@ -283,10 +283,42 @@ def merkle_root(bits: Iterable[int], *, leaf_size: int = 1 << 16) -> str:
                   for i in range(0, len(leaves), 2)]
     return leaves[0].hex()
 
+def _scalar_value(bits: int) -> float:
+    """One bf16 bit pattern as a Python float (no numpy, no allocation)."""
+    return struct.unpack('<f', b'\x00\x00' + struct.pack('<H', int(bits)))[0]
+
+
+def nesterov_step(mean_bits, prev_bits, beta):
+    """Nesterov outer step over two consecutive round means, lr folded out.
+
+    The default shard path folds the round mean through :func:`ema`. This is the
+    other convention, the one our measured 306 M runs used
+    (``crowdgpt_ng/diloco.py``): ``step = m + beta * (m - prev)``. Two
+    aggregators that disagree here produce different weights from identical
+    deltas, which is exactly what a deterministic merge contract exists to
+    remove, so both are available and the caller names one.
+    """
+    b = float(beta)
+    if not 0.0 <= b <= 1.0:
+        raise DeterminismError("nesterov beta must be in [0, 1]")
+    if len(mean_bits) != len(prev_bits):
+        raise DeterminismError("nesterov shapes differ")
+    if HAS_NUMPY:
+        import numpy as np
+        m = dequantize_array(np.asarray(mean_bits, dtype=np.uint16))
+        p = dequantize_array(np.asarray(prev_bits, dtype=np.uint16))
+        return tuple(int(x) for x in _bits_from_float_array(m + b * (m - p)))
+    out = []
+    for mb, pb in zip(mean_bits, prev_bits):
+        m = _scalar_value(mb)
+        out.append(float_to_bf16_bits(m + b * (m - _scalar_value(pb))))
+    return tuple(out)
+
+
 __all__ = [
     "BF16_NAN", "DeterminismError", "apply_delta", "apply_sparse_delta",
     "assert_same", "bf16_bits_to_float", "bits_to_bytes", "bytes_to_bits",
     "HAS_NUMPY", "apply_delta_array", "dequantize", "dequantize_array", "ema",
-    "float_to_bf16_bits", "hash_bits", "merkle_root", "merge_with_residual",
+    "float_to_bf16_bits", "hash_bits", "merkle_root", "nesterov_step", "merge_with_residual",
     "merge_with_residual_reference", "quantize", "weighted_mean",
 ]
