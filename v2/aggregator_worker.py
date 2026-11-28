@@ -28,10 +28,20 @@ class ShardWorker:
     def __init__(self, spec: ShardSpec, base_bits: Sequence[int], *,
                  beta: float = 0.9, base_revision: str,
                  object_store: ObjectStore, aggregator_id: str,
-                 total_size: Optional[int] = None) -> None:
+                 total_size: Optional[int] = None,
+                 momentum: str = "ema",
+                 master_dtype: Optional[str] = None) -> None:
+        # The worker is where a round actually runs, so the conventions the
+        # merge contract grew in #5 (momentum) and #6 (master precision) have to
+        # be reachable from here. They were not: ShardedAggregator accepted both
+        # while this class forwarded neither, so a worker could not run the
+        # Nesterov convention the measured 306 M runs used, nor keep an fp32
+        # master. Defaults are unchanged, because flipping one silently would
+        # move every published state hash.
         self.aggregator = ShardAggregator(
             spec, base_bits, beta=beta, base_revision=base_revision,
             total_size=total_size, aggregator_id=aggregator_id,
+            momentum=momentum, master_dtype=master_dtype,
         )
         self.object_store = object_store
         self.aggregator_id = str(aggregator_id)
