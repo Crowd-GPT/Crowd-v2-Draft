@@ -173,7 +173,9 @@ app = create_app_from_env()
 
 def main() -> None:
     import uvicorn
-    uvicorn.run("v2.service:app", host="0.0.0.0",
+    # Loopback is the default for a unit that starts by itself; a coordinator
+    # that needs to be reachable sets HOST explicitly.
+    uvicorn.run("v2.service:app", host=os.getenv("HOST", "0.0.0.0"),
                 port=int(os.getenv("PORT", "5007")), reload=False)
 
 
