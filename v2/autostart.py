@@ -469,6 +469,25 @@ class Backend:
                 "supervisor": [a.as_dict() for a in answers]}
 
 
+def _login_name() -> Optional[str]:
+    """The current login name, or ``None`` when it cannot be determined.
+
+    Used both to enable linger and to ask whether linger is on; both must fail
+    quiet rather than guess a name, because ``loginctl`` with the wrong name is
+    a confusing error instead of a clean "cannot tell".
+    """
+    try:
+        import pwd
+        name = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        try:
+            import getpass
+            name = getpass.getuser()
+        except (EOFError, OSError, KeyError):
+            return None
+    return name or None
+
+
 class SystemdUserBackend(Backend):
     """A user unit under ``~/.config/systemd/user``, enabled for default.target.
 
@@ -499,8 +518,13 @@ class SystemdUserBackend(Backend):
             "[Unit]",
             f"Description={spec.description}",
             "Documentation=https://github.com/Crowd-GPT/Crowd-v2-Draft",
-            "After=network-online.target",
-            "Wants=network-online.target",
+            # A systemd *user* manager ships no network targets: its own tree
+            # has default.target and the graphical-session targets, while
+            # network-online.target exists only in the system manager. A Wants=
+            # on a unit the manager cannot see is at best a journal warning, so
+            # it would promise ordering that never happens. Syncthing's shipped
+            # user unit declares no network dependency either; the coordinator
+            # retries its own requests.
             f"StartLimitIntervalSec={max(60, spec.restart_delay_s * 12)}",
             "StartLimitBurst=5",
             "",
@@ -547,8 +571,16 @@ class SystemdUserBackend(Backend):
                 ["systemctl", "--user", "daemon-reload"]]
 
     def status_commands(self) -> list:
-        return [["systemctl", "--user", "is-enabled", self.unit],
-                ["systemctl", "--user", "is-active", self.unit]]
+        commands = [["systemctl", "--user", "is-enabled", self.unit],
+                    ["systemctl", "--user", "is-active", self.unit]]
+        # An enabled unit without linger starts at login, not at boot. That
+        # difference is invisible in `is-enabled`, so ask for it separately:
+        # "runs at startup" is the promise the user asked for.
+        name = _login_name()
+        if name is not None:
+            commands.append(["loginctl", "show-user", name,
+                             "--property=Linger", "--value"])
+        return commands
 
     def linger_commands(self) -> list:
         """Make an enabled unit start at boot, not at login.
@@ -559,25 +591,25 @@ class SystemdUserBackend(Backend):
         linger for oneself normally needs no root, but some systems forbid it, so
         a failure is a warning rather than a failed install.
         """
-        try:
-            import pwd
-            name = pwd.getpwuid(os.getuid()).pw_name
-        except (ImportError, KeyError):
-            try:
-                import getpass
-                name = getpass.getuser()
-            except (EOFError, OSError, KeyError):
-                return []
-        if not name:
+        name = _login_name()
+        if name is None:
             return []
         return [["loginctl", "enable-linger", name]]
 
     def _status_from(self, installed: bool, answers: list) -> dict:
         report = super()._status_from(installed, answers)
-        if len(answers) == 2:
-            enabled, active = answers
+        if len(answers) >= 2:
+            enabled, active = answers[0], answers[1]
             report["enabled"] = enabled.out.strip() or None
             report["active"] = active.out.strip() or None
+            linger = None
+            if len(answers) > 2:
+                value = answers[2].out.strip().lower()
+                linger = value if value in {"yes", "no"} else None
+            report["linger"] = linger
+            # Yes means the unit is started by the user manager at boot; no
+            # means at login. Unknown stays unknown rather than optimistic.
+            report["startsAtBoot"] = {"yes": True, "no": False}.get(linger)
             bus = any(session_bus_missing(a.err) for a in answers)
             report["supervisorAvailable"] = not bus
             if bus:
@@ -748,7 +780,7 @@ class WindowsTaskBackend(Backend):
             log = os.path.join(self.home, ".crowdgpt", f"{spec.name}.log")
             arguments = ["-m", "v2.autostart", "supervise", "--log", log,
                          "--", *spec.program]
-        root = ET.Element(f"{{{_TASK_NS}}}Task", {"version": "1.2"})
+        root = ET.Element(f"{{{_TASK_NS}}}Task", {"version": "1.3"})
         info = ET.SubElement(root, f"{{{_TASK_NS}}}RegistrationInfo")
         ET.SubElement(info, f"{{{_TASK_NS}}}Description").text = spec.description
         triggers = ET.SubElement(root, f"{{{_TASK_NS}}}Triggers")

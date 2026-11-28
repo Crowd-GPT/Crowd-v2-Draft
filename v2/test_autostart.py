@@ -12,6 +12,8 @@ import contextlib
 import io
 import os
 import plistlib
+import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -666,6 +668,118 @@ class CliTest(Base):
                                           os.path.join(base, "Local")}):
             self.assertTrue(default_data_dir(home=base, system="Windows")
                             .startswith(os.path.join(base, "Local")))
+
+
+class UserManagerTest(Base):
+    """A systemd *user* manager is not the system manager, and says so."""
+
+    def test_the_unit_promises_no_ordering_the_user_manager_cannot_keep(self):
+        # /usr/lib/systemd/user/ ships default.target and the graphical-session
+        # targets; network-online.target exists only in the system manager, so
+        # a Wants= on it is a journal warning and nothing more.
+        text = SystemdUserBackend(self.spec(), home=self.home,
+                                  runner=RecordingRunner()).render()
+        self.assertNotIn("network-online.target", text)
+        self.assertNotIn("Wants=", text)
+
+    @mock.patch("v2.autostart._login_name", return_value="alice")
+    def test_status_asks_whether_the_user_will_linger(self, _patched):
+        backend = SystemdUserBackend(self.spec(), home=self.home,
+                                     runner=RecordingRunner())
+        commands = backend.status_commands()
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(commands[2], ["loginctl", "show-user", "alice",
+                                       "--property=Linger", "--value"])
+
+    @mock.patch("v2.autostart._login_name", return_value="alice")
+    def test_status_says_whether_a_login_is_enough_to_start_it(self, _patched):
+        for answer, expected, at_boot in (("yes\n", "yes", True),
+                                         ("no\n", "no", False)):
+            runner = RecordingRunner({
+                "systemctl --user is-enabled crowdgpt-v2.service":
+                    Result(("systemctl",), 0, "enabled\n"),
+                "systemctl --user is-active crowdgpt-v2.service":
+                    Result(("systemctl",), 0, "active\n"),
+                "loginctl show-user alice --property=Linger --value":
+                    Result(("loginctl",), 0, answer),
+            })
+            backend = SystemdUserBackend(self.spec(), home=self.home,
+                                         runner=runner)
+            backend.install()
+            report = backend.status()
+            self.assertEqual(report["linger"], expected)
+            self.assertIs(report["startsAtBoot"], at_boot)
+
+    @mock.patch("v2.autostart._login_name", return_value=None)
+    def test_status_does_not_invent_an_answer_it_could_not_ask_for(self, _p):
+        backend = SystemdUserBackend(self.spec(), home=self.home,
+                                     runner=RecordingRunner(
+                                         default=Result(("systemctl",), 0,
+                                                        "enabled\n")))
+        self.assertEqual(len(backend.status_commands()), 2)
+        backend.install()
+        report = backend.status()
+        self.assertIsNone(report["linger"])
+        self.assertIsNone(report["startsAtBoot"])
+
+
+class WindowsSchemaTest(Base):
+    """The task document against the published schema, since no Windows host."""
+
+    ALLOWED = {"RegistrationInfo", "Triggers", "Principals", "Settings",
+               "Actions", "Data"}
+
+    def backend(self) -> WindowsTaskBackend:
+        return WindowsTaskBackend(self.spec(), home=self.home)
+
+    def root(self) -> ET.Element:
+        text = self.backend().render()
+        return ET.fromstring(text.split("\n", 1)[1])
+
+    def test_the_document_declares_the_published_schema_version(self):
+        self.assertEqual(self.root().get("version"), "1.3")
+
+    def test_every_element_is_a_task_element(self):
+        root = self.root()
+        self.assertEqual(root.tag, f"{{{TASK_NS}}}Task")
+        for child in root:
+            self.assertIn(child.tag.split("}")[-1], self.ALLOWED, child.tag)
+        for element in root.iter():
+            self.assertTrue(element.tag.startswith(f"{{{TASK_NS}}}"),
+                            f"element outside the task namespace: {element.tag}")
+
+    def test_the_restart_policy_is_inside_the_schema_bounds(self):
+        restart = self.root().find(f".//{{{TASK_NS}}}RestartOnFailure")
+        self.assertIsNotNone(restart, "a restarting task needs RestartOnFailure")
+        interval = restart.find(f"{{{TASK_NS}}}Interval").text
+        count = int(restart.find(f"{{{TASK_NS}}}Count").text)
+        match = re.match(r"^PT(\d+)M$", interval)
+        self.assertIsNotNone(match, f"Interval must be a whole minute: {interval}")
+        self.assertGreaterEqual(int(match.group(1)), 1)
+        self.assertGreaterEqual(count, 1)
+        self.assertLessEqual(count, 255)
+
+    def test_the_written_document_carries_no_namespace_prefix(self):
+        backend = self.backend()
+        backend.write(backend.render(), force=False, dry_run=False)
+        with open(backend.artifact_path(), "rb") as handle:
+            raw = handle.read().decode("utf-16")
+        self.assertNotIn("ns0:", raw)
+        self.assertIn(f'xmlns="{TASK_NS}"', raw)
+
+
+class DesktopEntryTest(Base):
+    def test_desktop_file_validate_accepts_the_entry(self):
+        validator = shutil.which("desktop-file-validate")
+        if not validator:
+            self.skipTest("desktop-file-validate is not installed here")
+        backend = XdgAutostartBackend(self.spec(), home=self.home)
+        path = os.path.join(self.tmp, "crowdgpt-v2.desktop")
+        with open(path, "w") as handle:
+            handle.write(backend.render())
+        proc = subprocess.run([validator, path], capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 class RunnerTest(unittest.TestCase):
