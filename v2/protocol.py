@@ -233,9 +233,16 @@ class ShardResult:
     gate_state: str
     signature: str = ""
     schema: str = SCHEMA
+    # Per-delta gate verdicts, keyed by delta hash, exactly as published. Empty
+    # for records signed before attestation existed, and omitted from the
+    # payload in that case so their digests do not change.
+    verdicts: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
-        return _payload(asdict(self))
+        body = _payload(asdict(self))
+        if not body.get("verdicts"):
+            body.pop("verdicts", None)
+        return body
 
     def content_hash(self) -> str:
         body = {k: v for k, v in self.as_dict().items() if k != "signature"}
@@ -251,6 +258,16 @@ class ShardResult:
         _hex(self.verdict_root, "verdict_root")
         if self.gate_state not in {"measured", "unmeasured", "degraded"}:
             raise ProtocolError("gate_state must be measured, unmeasured, or degraded")
+        if not isinstance(self.verdicts, Mapping):
+            raise ProtocolError("verdicts must be a mapping of delta hash to verdict")
+        for h, verdict in self.verdicts.items():
+            if not isinstance(h, str) or not _HEX64.match(h):
+                raise ProtocolError("verdict keys must be delta hashes")
+            if not isinstance(verdict, Mapping):
+                raise ProtocolError("each verdict must be a mapping")
+            for key in ("accepted", "measured"):
+                if key not in verdict:
+                    raise ProtocolError(f"verdict for {h} has no {key}")
         return self
 
 

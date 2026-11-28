@@ -13,10 +13,11 @@ comments.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from .determinism import (DeterminismError, apply_delta, ema, hash_bits,
                           nesterov_step, weighted_mean)
+from .gate_attestation import GATE_STATES, attestation_root, derive_gate_state
 from .master_state import MasterState
 from .duel_registry import DuelRegistry
 from .protocol import ShardResult, digest_of
@@ -130,27 +131,64 @@ class ShardAggregator:
             allowed.append(d)
         return allowed, sorted(blocked), sorted(losers)
 
+    def _resolve_gate(self, gate_state: Optional[str],
+                      verdicts: Optional[Mapping[str, Mapping[str, Any]]]
+                      ) -> tuple[str, dict[str, dict]]:
+        """The gate state to publish, and the per-delta verdicts backing it.
+
+        With no verdicts the caller's label stands, defaulting to ``measured``
+        so a record written against the v2-1 format is unchanged. With verdicts
+        the label is a consequence of them, and a caller that declares something
+        the evidence does not support is refused rather than published.
+        """
+        if verdicts is None:
+            state = "measured" if gate_state is None else str(gate_state)
+            if state not in GATE_STATES:
+                raise ShardError("unknown gate state")
+            return state, {}
+        published = {str(h): dict(v) for h, v in verdicts.items()}
+        state = derive_gate_state(published)
+        if gate_state is not None:
+            declared = str(gate_state)
+            if declared not in GATE_STATES:
+                raise ShardError("unknown gate state")
+            if declared != state:
+                raise ShardError(
+                    f"declared gate_state {declared!r} but the verdicts support "
+                    f"{state!r}")
+        return state, published
+
     def apply_round(self, deltas: Sequence[DeltaProposal], round_no: int, *,
                     duels: Optional[DuelRegistry] = None,
-                    gate_state: str = "measured") -> ShardResult:
-        if gate_state not in {"measured", "unmeasured", "degraded"}:
-            raise ShardError("unknown gate state")
+                    gate_state: Optional[str] = None,
+                    verdicts: Optional[Mapping[str, Mapping[str, Any]]] = None
+                    ) -> ShardResult:
         for d in deltas:
             d.validate(self.total_size)
         allowed, blocked, losers = self._filter(deltas, round_no, duels)
+        merged = sorted(d.delta_hash for d in allowed)
+        gate_state, published = self._resolve_gate(gate_state, verdicts)
+        if published:
+            # An attested record commits to its own verdicts, so a reader can
+            # recompute the root from the payload alone.
+            verdict_root = attestation_root(round_no=round_no,
+                                            gate_state=gate_state,
+                                            verdicts=published)
+        else:
+            # The v2-1 formula, unchanged, for records with no attestation.
+            verdict_root = digest_of({"round": int(round_no), "merged": merged,
+                                      "blocked": blocked, "losers": losers,
+                                      "gate": gate_state})
 
         if not allowed:
             output_hash = hash_bits(self.base_bits)
-            verdict_root = digest_of({"round": int(round_no), "merged": [],
-                                      "blocked": blocked, "losers": losers,
-                                      "gate": gate_state})
             result = ShardResult(
                 shard_id=self.spec.shard_id, round=int(round_no),
                 param_start=self.spec.param_start, param_end=self.spec.param_end,
                 aggregator_id=self.aggregator_id, base_revision=self.base_revision,
                 input_root=digest_of([]), output_hash=output_hash,
                 output_bytes=len(self.base_bits) * 2, verdict_root=verdict_root,
-                gate_state=gate_state,
+                gate_state=gate_state, verdicts=published,
             ).validate()
             self.last_result = result
             return result
@@ -176,17 +214,13 @@ class ShardAggregator:
             # a step smaller than half an ulp accumulates instead of vanishing.
             self.base_bits = self._master.apply(step)
         self.round = max(self.round, int(round_no))
-        merged = sorted(d.delta_hash for d in allowed)
         result = ShardResult(
             shard_id=self.spec.shard_id, round=int(round_no),
             param_start=self.spec.param_start, param_end=self.spec.param_end,
             aggregator_id=self.aggregator_id, base_revision=self.base_revision,
             input_root=digest_of(merged), output_hash=hash_bits(self.base_bits),
-            output_bytes=len(self.base_bits) * 2,
-            verdict_root=digest_of({"round": int(round_no), "merged": merged,
-                                    "blocked": blocked, "losers": losers,
-                                    "gate": gate_state}),
-            gate_state=gate_state,
+            output_bytes=len(self.base_bits) * 2, verdict_root=verdict_root,
+            gate_state=gate_state, verdicts=published,
         ).validate()
         self.last_result = result
         return result
@@ -220,9 +254,12 @@ class ShardedAggregator:
 
     def apply_round(self, deltas: Sequence[DeltaProposal], round_no: int, *,
                     duels: Optional[DuelRegistry] = None,
-                    gate_state: str = "measured") -> MergeReport:
+                    gate_state: Optional[str] = None,
+                    verdicts: Optional[Mapping[str, Mapping[str, Any]]] = None
+                    ) -> MergeReport:
         results = [shard.apply_round(deltas, round_no, duels=duels,
-                                     gate_state=gate_state) for shard in self.shards]
+                                     gate_state=gate_state, verdicts=verdicts)
+                   for shard in self.shards]
         self.base_bits = tuple(b for shard in self.shards for b in shard.base_bits)
         blocked = duels.blocked_delta_hashes(round_no) if duels else set()
         losers = duels.loser_delta_hashes(round_no) if duels else set()

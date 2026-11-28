@@ -52,7 +52,7 @@ class ShardWorker:
 
     def run_round(self, proposals: Sequence[DeltaProposal], round_no: int, *,
                   gate: GateSource, duels: Optional[DuelRegistry] = None,
-                  gate_state: str = "measured") -> dict:
+                  gate_state: Optional[str] = None) -> dict:
         verdicts: dict[str, dict] = {}
         accepted: list[DeltaProposal] = []
         rejected: list[str] = []
@@ -68,8 +68,11 @@ class ShardWorker:
         losers = sorted(duels.loser_delta_hashes(round_no)) if duels else []
         merged = sorted(p.delta_hash for p in accepted
                         if p.delta_hash not in blocked and p.delta_hash not in losers)
+        # The verdicts the gate just produced are published with the result, so
+        # the record supports its gate state instead of asserting it.
         result = self.aggregator.apply_round(
-            accepted, round_no, duels=duels, gate_state=gate_state)
+            accepted, round_no, duels=duels, gate_state=gate_state,
+            verdicts=verdicts)
         key = shard_result_key(round_no, self.aggregator.spec.shard_id,
                                self.aggregator_id)
         record = dict(result.as_dict())
@@ -94,6 +97,7 @@ class ShardWorker:
             "rejected": sorted(rejected),
             "blocked": blocked,
             "losers": losers,
+            "gate_state": result.gate_state,
             "state_hash": self.state_hash(),
         }
 

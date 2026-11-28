@@ -61,6 +61,13 @@ from .coordinator import Coordinator  # noqa: F401
 from .coordinator_state import CoordinatorState  # noqa: F401
 from .state_store import SQLiteStore, StoreError as StateStoreError  # noqa: F401
 from .gate import GateVerdict, judge_delta  # noqa: F401
+from .gate_attestation import (  # noqa: F401
+    AttestationError,
+    attestation_root,
+    build_attestation,
+    derive_gate_state,
+    verify_attestation,
+)
 from .aggregator_worker import AggregatorError, ShardWorker  # noqa: F401
 from .hf_store import (  # noqa: F401
     DEFAULT_REPO_ID,
