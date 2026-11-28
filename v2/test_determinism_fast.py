@@ -4,7 +4,6 @@ must actually rescue updates that a bf16 master would otherwise erase."""
 import math
 import random
 
-import pytest
 
 from v2 import determinism as D
 
@@ -105,10 +104,12 @@ def test_merkle_root_is_stable_and_sensitive():
 
 
 def test_merkle_root_rejects_a_bad_leaf_size():
-    with pytest.raises(D.DeterminismError):
-        D.merkle_root(D.quantize([1.0, 2.0]), leaf_size=0)
-    with pytest.raises(D.DeterminismError):
-        D.merkle_root(D.quantize([1.0, 2.0]), leaf_size=3)
+    for bad in (0, 3):
+        try:
+            D.merkle_root(D.quantize([1.0, 2.0]), leaf_size=bad)
+        except D.DeterminismError:
+            continue
+        raise AssertionError(f"leaf_size={bad} should have been rejected")
 
 
 def test_a_known_digest_so_other_architectures_can_compare():

@@ -17,6 +17,7 @@ from enum import Enum
 from typing import Mapping, Optional, Sequence
 
 from .duel import DuelError, DuelPending, DuelVerdict, validate_arbiter
+from .duel_standing import DuelRefused
 from .protocol import digest_of
 
 
@@ -69,17 +70,32 @@ class DuelRegistry:
     def __init__(self) -> None:
         self._cases: dict[str, DuelCase] = {}
         self._pairs: dict[tuple, str] = {}
+        # Duels released by expire_pending(): nobody could arbitrate them in
+        # time, so they stop blocking. Kept out of DuelCase so the persisted
+        # record format does not change.
+        self._expired: set[str] = set()
 
     # ---- open -----------------------------------------------------------
     def open(self, *, round_no: int, base_revision: str, delta_a: str, delta_b: str,
              author_a: str, author_b: str, eval_hash: str, reason: str,
-             bf16_band_a: float = 0.0, bf16_band_b: float = 0.0) -> DuelCase:
+             bf16_band_a: float = 0.0, bf16_band_b: float = 0.0,
+             reporter: str = "", standing=None) -> DuelCase:
+        """Open a duel for a claimed divergence.
+
+        ``reporter`` and ``standing`` are optional. When a ledger is supplied the
+        claim is priced: a peer holding too many unresolved reports, or whose
+        reports are mostly dismissed, is refused before a pair is blocked.
+        """
         if delta_a == delta_b:
             raise DuelError("a duel needs two different deltas")
         if author_a == author_b:
             raise DuelError("a duel needs two different authors")
         if not delta_a or not delta_b:
             raise DuelError("delta hashes must be non-empty")
+        if standing is not None and reporter:
+            allowed, why = standing.can_report(reporter)
+            if not allowed:
+                raise DuelRefused(why)
         pair = (int(round_no), str(base_revision), tuple(sorted((delta_a, delta_b))))
         existing = self._pairs.get(pair)
         if existing and existing in self._cases:
@@ -94,6 +110,8 @@ class DuelRegistry:
         )
         self._cases[duel_id] = case
         self._pairs[pair] = duel_id
+        if standing is not None and reporter:
+            standing.record_open(reporter, duel_id)
         return case
 
     def load_record(self, record: Mapping) -> DuelCase:
@@ -198,10 +216,35 @@ class DuelRegistry:
                   if round_no is None or c.round == int(round_no)]
         return sorted(values, key=lambda c: c.duel_id)
 
+    def expire_pending(self, *, timeout_s: float, now: Optional[float] = None) -> list[str]:
+        """Release duels nobody could arbitrate within `timeout_s`.
+
+        `UNRESOLVED` counted as blocking, so a pair whose third arbiter never
+        arrived stayed out of every merge forever -- safe, and a free way to
+        stall an honest pair. Liveness wins after a deadline: the pair is
+        released and each delta is judged by the gate alone. The ids are
+        returned so the coordinator can mark them in its own store.
+        """
+        if float(timeout_s) <= 0:
+            return []
+        now_ts = time.time() if now is None else float(now)
+        released: list[str] = []
+        for case in self.cases():
+            if case.state not in (DuelState.PENDING, DuelState.ASSIGNED, DuelState.UNRESOLVED):
+                continue
+            if now_ts - float(case.created_at) < float(timeout_s):
+                continue
+            self._expired.add(case.duel_id)
+            case.note = (case.note or "") + f"expired after {float(timeout_s):.0f}s without a verdict"
+            released.append(case.duel_id)
+        return sorted(released)
+
     def blocked_delta_hashes(self, round_no: Optional[int] = None) -> set[str]:
         out: set[str] = set()
         for case in self.cases(round_no):
             if case.state in (DuelState.PENDING, DuelState.ASSIGNED, DuelState.UNRESOLVED):
+                if case.duel_id in self._expired:
+                    continue
                 out.update(case.delta_hashes())
         return out
 
