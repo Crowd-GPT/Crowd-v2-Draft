@@ -17,6 +17,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from .determinism import (DeterminismError, apply_delta, ema, hash_bits,
                           nesterov_step, weighted_mean)
+from .governor import Governor
 from .gate_attestation import GATE_STATES, attestation_root, derive_gate_state
 from .master_state import MasterState
 from .duel_registry import DuelRegistry
@@ -255,11 +256,24 @@ class ShardedAggregator:
     def apply_round(self, deltas: Sequence[DeltaProposal], round_no: int, *,
                     duels: Optional[DuelRegistry] = None,
                     gate_state: Optional[str] = None,
-                    verdicts: Optional[Mapping[str, Mapping[str, Any]]] = None
+                    verdicts: Optional[Mapping[str, Mapping[str, Any]]] = None,
+                    governor: Optional[Governor] = None
                     ) -> MergeReport:
-        results = [shard.apply_round(deltas, round_no, duels=duels,
-                                     gate_state=gate_state, verdicts=verdicts)
-                   for shard in self.shards]
+        # One unit of work is one shard: large enough that pacing means
+        # something, small enough that a game waiting on us does not wait for a
+        # whole round. The governor changes when a shard runs, never what it
+        # computes, so the published hash is unaffected either way.
+        results = []
+        for shard in self.shards:
+            if governor is None:
+                results.append(shard.apply_round(
+                    deltas, round_no, duels=duels, gate_state=gate_state,
+                    verdicts=verdicts))
+            else:
+                with governor.pace():
+                    results.append(shard.apply_round(
+                        deltas, round_no, duels=duels, gate_state=gate_state,
+                        verdicts=verdicts))
         self.base_bits = tuple(b for shard in self.shards for b in shard.base_bits)
         blocked = duels.blocked_delta_hashes(round_no) if duels else set()
         losers = duels.loser_delta_hashes(round_no) if duels else set()
