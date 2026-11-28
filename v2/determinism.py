@@ -261,6 +261,25 @@ def merge_with_residual_reference(base_bits, delta_bits, residual_bits=None):
     return tuple(out), tuple(carried)
 
 
+def merkle_from_leaves(leaves: Iterable[bytes]) -> str:
+    """Root of the canonical Merkle tree over already-hashed leaves.
+
+    The tree rule is part of the contract: an odd node count duplicates the last
+    node before pairing, so the root does not depend on padding bytes. The shard
+    manifest uses this same function, which is why a root computed there matches
+    a root computed over the flat state with matching leaf boundaries.
+    """
+    nodes = [bytes(leaf) for leaf in leaves]
+    if not nodes:
+        return hashlib.sha256(b"").hexdigest()
+    while len(nodes) > 1:
+        if len(nodes) % 2:
+            nodes.append(nodes[-1])
+        nodes = [hashlib.sha256(nodes[i] + nodes[i + 1]).digest()
+                 for i in range(0, len(nodes), 2)]
+    return nodes[0].hex()
+
+
 def merkle_root(bits: Iterable[int], *, leaf_size: int = 1 << 16) -> str:
     """Merkle root over fixed-size leaves of the bf16 state.
 
@@ -269,19 +288,11 @@ def merkle_root(bits: Iterable[int], *, leaf_size: int = 1 << 16) -> str:
     sample of the others and still detect a lying aggregator with overwhelming
     probability, without hashing the whole model on a phone.
     """
-    data = bits_to_bytes(bits)
     if leaf_size <= 0 or leaf_size % 2:
         raise DeterminismError("leaf_size must be a positive even number of bytes")
-    leaves = [hashlib.sha256(data[i:i + leaf_size]).digest()
-              for i in range(0, len(data), leaf_size)]
-    if not leaves:
-        return hashlib.sha256(b"").hexdigest()
-    while len(leaves) > 1:
-        if len(leaves) % 2:
-            leaves.append(leaves[-1])
-        leaves = [hashlib.sha256(leaves[i] + leaves[i + 1]).digest()
-                  for i in range(0, len(leaves), 2)]
-    return leaves[0].hex()
+    data = bits_to_bytes(bits)
+    return merkle_from_leaves(hashlib.sha256(data[i:i + leaf_size]).digest()
+                              for i in range(0, len(data), leaf_size))
 
 def _scalar_value(bits: int) -> float:
     """One bf16 bit pattern as a Python float (no numpy, no allocation)."""
@@ -319,6 +330,6 @@ __all__ = [
     "BF16_NAN", "DeterminismError", "apply_delta", "apply_sparse_delta",
     "assert_same", "bf16_bits_to_float", "bits_to_bytes", "bytes_to_bits",
     "HAS_NUMPY", "apply_delta_array", "dequantize", "dequantize_array", "ema",
-    "float_to_bf16_bits", "hash_bits", "merkle_root", "nesterov_step", "merge_with_residual",
+    "float_to_bf16_bits", "hash_bits", "merkle_from_leaves", "merkle_root", "nesterov_step", "merge_with_residual",
     "merge_with_residual_reference", "quantize", "weighted_mean",
 ]

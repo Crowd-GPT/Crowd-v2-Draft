@@ -41,6 +41,14 @@ from .duel import (  # noqa: F401
     validate_arbiter,
 )
 from .duel_registry import DuelCase, DuelRegistry, DuelState  # noqa: F401
+from .shard_manifest import (  # noqa: F401
+    ManifestError,
+    ShardCommitment,
+    ShardManifest,
+    build_manifest,
+    manifest_from_hashes,
+    verify_shard,
+)
 from .shard_aggregator import (  # noqa: F401
     DeltaProposal,
     MergeReport,

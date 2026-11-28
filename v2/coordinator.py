@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from typing import Mapping, Optional, Sequence
 
+from .determinism import hash_bits
 from .duel import DuelVerdict
 from .duel_registry import DuelCase, DuelRegistry
 from .protocol import Submission
+from .shard_manifest import ShardManifest, manifest_from_hashes
 from .shard_aggregator import (
     DeltaProposal,
     MergeReport,
@@ -70,6 +72,28 @@ class Coordinator:
               gate_state: str = "measured") -> MergeReport:
         return self.aggregator.apply_round(deltas, round_no, duels=self.duels,
                                            gate_state=gate_state)
+
+    # ---- verification ---------------------------------------------------
+    def shard_manifest(self, round_no: Optional[int] = None) -> ShardManifest:
+        """The round root and per-shard proofs, from published shard results.
+
+        A shard whose last result is for this round is committed by that
+        result's ``output_hash``; the weights are only hashed for shards that
+        have not produced one, so the normal path costs no extra pass.
+        """
+        # Default to the last round the aggregator actually merged: that is what
+        # the published state reflects, and it is what the shard results commit
+        # to. `self.round` tracks submissions, which can be ahead of a merge.
+        r = (max((s.round for s in self.aggregator.shards), default=0)
+             if round_no is None else int(round_no))
+        entries = []
+        for shard in self.aggregator.shards:
+            last = shard.last_result
+            digest = (last.output_hash if last is not None and last.round == r
+                      else hash_bits(shard.base_bits))
+            entries.append((shard.spec.shard_id, shard.spec.param_start,
+                            shard.spec.param_end, digest))
+        return manifest_from_hashes(r, self.base_revision, entries)
 
     # ---- status ---------------------------------------------------------
     def status(self, round_no: Optional[int] = None) -> dict:
