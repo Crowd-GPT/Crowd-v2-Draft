@@ -22,9 +22,11 @@ import xml.etree.ElementTree as ET
 from unittest import mock
 
 from v2.autostart import (
-    AutostartError, AutostartSpec, LaunchAgentBackend, RecordingRunner, Result,
-    SubprocessRunner, SystemdUserBackend, WindowsTaskBackend, XdgAutostartBackend,
-    backend_for, default_data_dir, default_spec, main, verify_launch,
+    RESTART_EXIT_CODE, SUPERVISE_DEFAULT_RESTARTS, AutostartError, AutostartSpec,
+    LaunchAgentBackend, RecordingRunner, Result, SubprocessRunner,
+    SystemdUserBackend, WindowsTaskBackend, XdgAutostartBackend, backend_for,
+    default_data_dir, default_spec, main, supervise, windows_restart_interval,
+    verify_launch,
 )
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
@@ -39,6 +41,23 @@ class Base(unittest.TestCase):
         self.workdir = os.path.join(self.tmp, "work dir")   # a space, on purpose
         os.makedirs(self.home)
         os.makedirs(self.workdir)
+        # Pin the XDG roots too. A developer or CI shell that exports either one
+        # would otherwise let one test write a real unit where the next test
+        # looks, and the suite would pass or fail depending on the terminal it
+        # was started from.
+        saved = {name: os.environ.get(name)
+                 for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME")}
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(self.tmp, "config")
+        os.environ["XDG_DATA_HOME"] = os.path.join(self.tmp, "data")
+
+        def restore() -> None:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+        self.addCleanup(restore)
 
     def spec(self, **kwargs) -> AutostartSpec:
         program = kwargs.pop("program", (sys.executable, "-m", "v2.service"))
@@ -390,11 +409,35 @@ class WindowsTest(Base):
         self.assertIsNone(self.find("Settings/RestartOnFailure",
                                     restart=False))
 
-    def test_the_action_carries_an_absolute_command_and_its_arguments(self):
+    def test_a_restarting_task_runs_the_monitor_not_the_service(self):
+        # RestartOnFailure only covers a task that fails to start, so a crashed
+        # child has to be restarted by something inside the task.
         self.assertEqual(self.find("Actions/Exec/Command").text, sys.executable)
-        self.assertEqual(self.find("Actions/Exec/Arguments").text, "-m v2.service")
+        arguments = self.find("Actions/Exec/Arguments").text
+        self.assertIn("-m v2.autostart supervise", arguments)
+        self.assertIn("--log", arguments)
+        self.assertTrue(arguments.rstrip().endswith("-m v2.service"), arguments)
         self.assertEqual(self.find("Actions/Exec/WorkingDirectory").text,
                          self.workdir)
+
+    def test_without_restart_the_task_runs_the_service_directly(self):
+        spec = self.spec(restart=False)
+        backend = WindowsTaskBackend(spec, home=self.home, runner=RecordingRunner())
+        rendered = backend.render()
+        self.assertIn("<Arguments>-m v2.service</Arguments>", rendered)
+        self.assertNotIn("supervise", rendered)
+
+    def test_encode_reproduces_what_install_writes(self):
+        # render redirects these bytes to a file, so they must match the disk
+        # artifact exactly: BOM, encoding and declaration have to agree or
+        # schtasks rejects the file.
+        backend = self.backend()
+        backend.install()
+        with open(backend.artifact_path(), "rb") as handle:
+            on_disk = handle.read()
+        self.assertEqual(backend.encode(backend.render()), on_disk)
+        self.assertTrue(on_disk.startswith(b"\xff\xfe") or
+                        on_disk.startswith(b"\xfe\xff"))
 
     def test_the_file_is_written_as_utf16_for_schtasks(self):
         backend = self.backend()
@@ -429,6 +472,28 @@ class WindowsTest(Base):
 
 
 class BackendForTest(Base):
+    def test_rendering_for_another_platform_is_allowed(self):
+        # Validating the Mac and Windows templates on a Linux box is the only
+        # way to check them without owning those machines; render writes and
+        # runs nothing, so it may look at any backend.
+        schtasks = backend_for(self.spec(), prefer="schtasks",
+                               system="Linux", home=self.home, strict=False)
+        self.assertIsInstance(schtasks, WindowsTaskBackend)
+        launchd = backend_for(self.spec(), prefer="launchd",
+                              system="Linux", home=self.home, strict=False)
+        self.assertIsInstance(launchd, LaunchAgentBackend)
+
+    def test_installing_another_platforms_backend_is_still_refused(self):
+        with self.assertRaises(AutostartError):
+            backend_for(self.spec(), prefer="schtasks", system="Linux")
+
+    def test_render_from_the_cli_crosses_platforms(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["render", "--backend", "schtasks"])
+        self.assertEqual(code, 0)
+        self.assertIn("<Task", out.getvalue())
+
     def test_auto_picks_xdg_without_a_session_bus(self):
         env = {k: v for k, v in os.environ.items()
                if k not in {"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}}
@@ -590,7 +655,13 @@ class CliTest(Base):
         base = os.path.join(self.tmp, "u")
         self.assertTrue(default_data_dir(home=base, system="Darwin")
                         .startswith(os.path.join(base, "Library")))
-        self.assertIn(".local", default_data_dir(home=base, system="Linux"))
+        # Spell both XDG cases out instead of inheriting whatever the shell has.
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": ""}):
+            self.assertIn(".local", default_data_dir(home=base, system="Linux"))
+        with mock.patch.dict(os.environ,
+                             {"XDG_DATA_HOME": os.path.join(base, "xdg")}):
+            self.assertTrue(default_data_dir(home=base, system="Linux")
+                            .startswith(os.path.join(base, "xdg")))
         with mock.patch.dict(os.environ, {"LOCALAPPDATA":
                                           os.path.join(base, "Local")}):
             self.assertTrue(default_data_dir(home=base, system="Windows")
@@ -608,6 +679,210 @@ class RunnerTest(unittest.TestCase):
             [sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
         self.assertEqual(result.rc, 124)
         self.assertIn("timed out", result.err)
+
+
+class FakeChild:
+    """A process that exits with scripted codes and records how it was stopped."""
+
+    def __init__(self, codes: list) -> None:
+        self.codes = codes
+        self.terminated = False
+        self.killed = False
+        self.waited = 0
+
+    def wait(self, timeout=None):
+        self.waited += 1
+        code = self.codes.pop(0) if self.codes else 0
+        if isinstance(code, BaseException):
+            raise code
+        return code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+class FakePopen:
+    def __init__(self, codes: list) -> None:
+        self.codes = list(codes)
+        self.calls: list = []
+        self.children: list = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        child = FakeChild(self.codes)
+        self.children.append(child)
+        return child
+
+
+class SuperviseTest(Base):
+    """The monitor process that Windows needs because Task Scheduler has none."""
+
+    def run_supervisor(self, codes, **kwargs):
+        fake = FakePopen(codes)
+        delays: list = []
+        kwargs.setdefault("clock", lambda: 0.0)
+        report = supervise([sys.executable, "-c", "pass"], popen=fake,
+                           sleep=delays.append, **kwargs)
+        return report, fake, delays
+
+    def test_a_clean_exit_stops_without_a_restart(self):
+        report, fake, delays = self.run_supervisor([0])
+        self.assertEqual(report["stopped"], "clean")
+        self.assertEqual(report["runs"], 1)
+        self.assertEqual(report["exitCodes"], [0])
+        self.assertEqual(delays, [])
+
+    def test_a_crash_is_restarted_after_a_delay(self):
+        report, fake, delays = self.run_supervisor([1, 0])
+        self.assertEqual(report["stopped"], "clean")
+        self.assertEqual(report["runs"], 2)
+        self.assertEqual(report["restarts"], 1)
+        self.assertEqual(delays, [1.0])
+
+    def test_the_delay_doubles_and_is_capped(self):
+        report, _, delays = self.run_supervisor([1, 1, 1, 0],
+                                                base_delay_s=1.0, max_delay_s=3.0)
+        self.assertEqual(delays, [1.0, 2.0, 3.0])
+
+    def test_a_requested_restart_is_free(self):
+        report, _, delays = self.run_supervisor([RESTART_EXIT_CODE, 0])
+        self.assertEqual(report["requestedRestarts"], 1)
+        self.assertEqual(report["restarts"], 0)      # did not use the budget
+        self.assertEqual(delays, [])                 # and did not wait
+        self.assertEqual(report["stopped"], "clean")
+
+    def test_a_service_that_always_asks_to_restart_is_still_bounded(self):
+        report, _, _ = self.run_supervisor([RESTART_EXIT_CODE] * 12,
+                                           max_restarts=1)
+        self.assertEqual(report["stopped"], "exhausted")
+        self.assertEqual(report["runs"], 5)          # 1 + max(4, 1*4)
+
+    def test_the_failure_budget_is_respected(self):
+        report, _, _ = self.run_supervisor([1, 1, 1, 0], max_restarts=2)
+        self.assertEqual(report["stopped"], "exhausted")
+        self.assertEqual(report["runs"], 3)
+        self.assertEqual(report["restarts"], 2)
+
+    def test_interrupt_terminates_the_child_and_does_not_restart(self):
+        report, fake, delays = self.run_supervisor([KeyboardInterrupt()])
+        self.assertEqual(report["stopped"], "interrupted")
+        self.assertEqual(report["exitCodes"], [None])
+        self.assertTrue(fake.children[0].terminated)
+        self.assertEqual(delays, [])
+
+    def test_a_child_that_ignores_sigterm_is_killed(self):
+        class Stubborn(FakeChild):
+            def wait(self, timeout=None):
+                if self.waited:
+                    raise subprocess.TimeoutExpired("svc", timeout)
+                self.waited += 1
+                raise KeyboardInterrupt()
+
+        child = Stubborn([])
+        report = supervise([sys.executable], popen=lambda *a, **k: child,
+                           sleep=lambda _s: None, clock=lambda: 0.0)
+        self.assertTrue(child.terminated)
+        self.assertTrue(child.killed)
+        self.assertEqual(report["stopped"], "interrupted")
+
+    def test_output_is_appended_to_the_log(self):
+        path = os.path.join(self.tmp, "logs", "v2.log")
+        report, fake, _ = self.run_supervisor([0], log_path=path)
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(report["log"], path)
+        self.assertIn("stdout", fake.calls[0][1])
+
+    def test_invalid_arguments_are_refused(self):
+        for kwargs in ({"max_restarts": -1}, {"base_delay_s": -1},
+                       {"max_delay_s": -1}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(AutostartError):
+                    supervise([sys.executable], **kwargs)
+        with self.assertRaises(AutostartError):
+            supervise([])
+
+    def test_the_cli_runs_a_real_child_and_reports_clean(self):
+        code = main(["supervise", "--json", "--", sys.executable, "-c",
+                     "raise SystemExit(0)"])
+        self.assertEqual(code, 0)
+
+    def test_the_cli_refuses_an_empty_command(self):
+        self.assertEqual(main(["supervise"]), 2)
+        self.assertEqual(main(["supervise", "--"]), 2)
+
+
+class LingerTest(Base):
+    """A user unit starts at login; --linger is what makes it start at boot."""
+
+    def backend(self, runner=None) -> SystemdUserBackend:
+        return SystemdUserBackend(self.spec(), home=self.home,
+                                  runner=runner or RecordingRunner())
+
+    def test_the_command_is_emitted_for_this_user(self):
+        import getpass
+        commands = self.backend().linger_commands()
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][:2], ["loginctl", "enable-linger"])
+        self.assertTrue(commands[0][2])
+        self.assertEqual(commands[0][2], getpass.getuser())
+
+    def test_install_runs_it_only_when_asked(self):
+        quiet = RecordingRunner()
+        self.backend(quiet).install()
+        self.assertFalse(any("loginctl" in call[0] for call in quiet.calls))
+
+        runner = RecordingRunner()
+        report = self.backend(runner).install(linger=True)
+        self.assertTrue(any("loginctl" in call[0] for call in runner.calls))
+        self.assertTrue(report["linger"]["requested"])
+        self.assertTrue(report["linger"]["ok"])
+        self.assertTrue(report["ok"])
+
+    def test_a_refused_linger_is_a_warning_not_a_failure(self):
+        name = self.backend().linger_commands()[0][2]
+        # RecordingRunner keys on the joined command line, not on a tuple.
+        failing = RecordingRunner({
+            f"loginctl enable-linger {name}":
+                Result(["loginctl"], 1, "", "Failed to enable lingering"),
+        })
+        report = self.backend(failing).install(linger=True)
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any("lingering" in w or "login" in w
+                            for w in report["warnings"]), report["warnings"])
+        self.assertFalse(report["linger"]["ok"])
+
+    def test_other_backends_have_no_linger_step(self):
+        xdg = XdgAutostartBackend(self.spec(), home=self.home,
+                                  runner=RecordingRunner())
+        self.assertEqual(xdg.linger_commands(), [])
+
+
+class WindowsRestartIntervalTest(unittest.TestCase):
+    """The schema bounds are the bug: PT1M minimum, Count <= 255."""
+
+    def test_sub_minute_delays_are_rounded_up_to_one_minute(self):
+        for seconds in (0, 1, 5, 59, 60):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(windows_restart_interval(seconds), "PT1M")
+
+    def test_longer_delays_round_up_to_whole_minutes(self):
+        self.assertEqual(windows_restart_interval(61), "PT2M")
+        self.assertEqual(windows_restart_interval(600), "PT10M")
+
+    def test_the_rendered_task_stays_inside_the_schema(self):
+        tmp = tempfile.mkdtemp(prefix="autostart-win-")
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", tmp], check=False))
+        spec = AutostartSpec(program=(sys.executable, "-m", "v2.service"),
+                             workdir=tmp, env={}, restart_delay_s=5)
+        rendered = WindowsTaskBackend(spec, home=tmp,
+                                      runner=RecordingRunner()).render()
+        interval = rendered.split("<Interval>")[1].split("</Interval>")[0]
+        self.assertEqual(interval, "PT1M")
+        count = int(rendered.split("<Count>")[1].split("</Count>")[0])
+        self.assertLessEqual(count, 255)
 
 
 if __name__ == "__main__":

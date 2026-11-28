@@ -9,7 +9,10 @@ each one has a wrong way that looks right:
   the wrong user with the wrong home directory. When there is no user session bus
   (containers, some minimal desktops) the fallback is an XDG autostart entry,
   which is weaker — it only fires on graphical login — and the install report
-  says so instead of silently pretending.
+  says so instead of silently pretending. A user unit starts at *login*; passing
+  ``--linger`` also runs ``loginctl enable-linger`` so an enabled unit starts at
+  boot, which is what a volunteer who reboots a headless box wants, and a system
+  that forbids it gets a warning rather than a failed install.
 * **macOS** — a LaunchAgent under ``~/Library/LaunchAgents``, loaded with
   ``launchctl bootstrap gui/<uid>``. ``KeepAlive`` is a dictionary
   (``SuccessfulExit: false``) so a crash restarts and a clean exit does not, which
@@ -20,6 +23,17 @@ each one has a wrong way that looks right:
   run hidden, needs no elevation, and can be inspected and removed by name.
   ``DisallowStartIfOnBatteries`` is turned off, because a laptop worker that only
   runs while plugged in is not a worker.
+* **Restarting** — supervision is platform-specific too. systemd and launchd
+  restart a crashed process themselves; Windows Task Scheduler's
+  ``RestartOnFailure`` only fires when a *task fails to start*, so a process that
+  crashes inside a running task stays dead until the next logon. The Windows task
+  therefore runs ``python -m v2.autostart supervise``, a monitor process that
+  restarts the service — the same split Syncthing ships (a monitor on Windows,
+  ``--no-restart`` under a native supervisor). The contract with that monitor is
+  one exit code: a service that wants to be restarted on purpose exits with
+  ``RESTART_EXIT_CODE`` (3), which is a requested stop rather than a crash, so it
+  restarts at once and never counts against the start limit. Four is reserved for
+  an upgrade, matching Syncthing.
 
 Everything here is per-user and reversible. Nothing needs ``sudo``, nothing
 touches a system path, and ``--dry-run`` prints every file and command without
@@ -82,6 +96,12 @@ DEFAULT_NAME = "crowdgpt-v2"
 MACOS_LABEL = "ai.crowdgpt.v2"
 WINDOWS_TASK = "CrowdGPT v2"
 DEFAULT_PORT = 5007
+# A worker that wants to be restarted (an upgrade, or a config change) exits
+# with this code. Every supervisor has to treat it as a requested stop rather
+# than a crash, or an upgrade looks like a failure and counts against the
+# start limit. Syncthing uses 3 for upgrade and 4 for restart; one code with
+# the same meaning keeps the contract small.
+RESTART_EXIT_CODE = 3
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -233,6 +253,19 @@ def systemd_env_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def windows_restart_interval(seconds: float) -> str:
+    """A ``RestartOnFailure/Interval`` the Task Scheduler schema accepts.
+
+    The schema types ``Interval`` as ``xs:duration`` with ``minInclusive``
+    ``PT1M``, so the launchd-style ``PT5S`` is rejected by ``schtasks /Create``
+    with a generic "incorrectly formatted or out of range" error that points at
+    the element and says nothing about the bound. Raise to whole minutes, and
+    never below one.
+    """
+    minutes = max(1, -(-int(max(0.0, float(seconds))) // 60))
+    return f"PT{minutes}M"
+
+
 def desktop_exec_quote(arg: str) -> str:
     """Desktop entries treat ``%`` as a field code and ``$`\\"`` specially."""
     escaped = (arg.replace("\\", "\\\\").replace('"', '\\"')
@@ -274,7 +307,26 @@ class Backend:
     def status_commands(self) -> list:
         return []
 
+    def linger_commands(self) -> list:
+        """Commands that make startup happen at boot instead of at login.
+
+        Only a systemd user service needs this, so the base class has nothing
+        to say; a backend that overrides it must tolerate the command failing
+        (an unprivileged user may not be allowed to linger).
+        """
+        return []
+
     # -- shared behaviour --------------------------------------------------
+    def encode(self, content: str) -> bytes:
+        """The exact bytes this backend writes to disk.
+
+        ``render`` uses it so that redirecting the output to a file produces
+        what ``install`` would have written. It matters for Windows: the task
+        declares UTF-16, so emitting it as UTF-8 text yields a file whose
+        declaration contradicts its encoding and every parser rejects it.
+        """
+        return content.encode("utf-8")
+
     def write(self, content, *, force: bool, dry_run: bool) -> bool:
         path = self.artifact_path()
         if os.path.exists(path) and not force:
@@ -287,7 +339,7 @@ class Backend:
         if dry_run:
             return True
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        data = content if isinstance(content, bytes) else self.encode(content)
         tmp = f"{path}.tmp-{os.getpid()}"
         with open(tmp, "wb") as handle:
             handle.write(data)
@@ -296,14 +348,25 @@ class Backend:
         return True
 
     def install(self, *, force: bool = False, start: bool = False,
-                dry_run: bool = False) -> dict:
+                dry_run: bool = False, linger: bool = False) -> dict:
         path = self.artifact_path()
         written = self.write(self.render(), force=force, dry_run=dry_run)
         commands = self.install_commands(path=path, force=force)
         if start:
             commands = commands + self.start_commands()
         results = [] if dry_run else [self.runner.run(c) for c in commands]
+        linger_commands = self.linger_commands() if linger else []
+        linger_results = ([] if dry_run
+                          else [self.runner.run(c) for c in linger_commands])
         errors, warnings = [], []
+        for result in linger_results:
+            # Linger needs privileges this user may not have; the unit is still
+            # installed and still starts at login, so this is advice, not a
+            # failure of the install.
+            if not result.ok:
+                warnings.append(f"{' '.join(result.argv)}: "
+                                f"{result.err or result.out} (the unit still "
+                                f"starts at login)")
         for result in results:
             if result.ok:
                 continue
@@ -322,6 +385,10 @@ class Backend:
             "commands": [list(c) for c in commands],
             "results": [r.as_dict() for r in results],
             "started": bool(start),
+            "linger": {"requested": bool(linger),
+                       "commands": [list(c) for c in linger_commands],
+                       "ok": (all(r.ok for r in linger_results)
+                              if linger_results else None)},
             "ok": written or not commands or not errors,
             "errors": errors,
             "warnings": warnings,
@@ -403,7 +470,16 @@ class SystemdUserBackend(Backend):
             lines.append(f"Environment={values}")
         lines.append("Restart=on-failure" if spec.restart else "Restart=no")
         lines.append(f"RestartSec={spec.restart_delay_s}s")
+        # A requested restart is a clean stop that still restarts, so it must
+        # not count against StartLimitBurst the way a crash does.
+        lines.append(f"SuccessExitStatus={RESTART_EXIT_CODE}")
+        if spec.restart:
+            lines.append(f"RestartForceExitStatus={RESTART_EXIT_CODE}")
         lines += [
+            "# Hardening. MemoryDenyWriteExecute is deliberately absent: CPython",
+            "# and its C extensions create write-and-execute mappings, so the",
+            "# unit would fail to start if this were copied from a Go service.",
+            "SystemCallArchitectures=native",
             "NoNewPrivileges=yes",
             "RestrictSUIDSGID=yes",
             "UMask=0077",
@@ -428,6 +504,28 @@ class SystemdUserBackend(Backend):
     def status_commands(self) -> list:
         return [["systemctl", "--user", "is-enabled", self.unit],
                 ["systemctl", "--user", "is-active", self.unit]]
+
+    def linger_commands(self) -> list:
+        """Make an enabled unit start at boot, not at login.
+
+        A user unit is only started when the user logs in. ``loginctl
+        enable-linger`` tells systemd to start that user's manager at boot, which
+        is what a volunteer who reboots a headless box actually wants. Enabling
+        linger for oneself normally needs no root, but some systems forbid it, so
+        a failure is a warning rather than a failed install.
+        """
+        try:
+            import pwd
+            name = pwd.getpwuid(os.getuid()).pw_name
+        except (ImportError, KeyError):
+            try:
+                import getpass
+                name = getpass.getuser()
+            except (EOFError, OSError, KeyError):
+                return []
+        if not name:
+            return []
+        return [["loginctl", "enable-linger", name]]
 
     def _status_from(self, installed: bool, answers: list) -> dict:
         report = super()._status_from(installed, answers)
@@ -540,6 +638,9 @@ class LaunchAgentBackend(Backend):
             "KeepAlive": {"SuccessfulExit": False} if spec.restart else False,
             "ThrottleInterval": max(10, spec.restart_delay_s),
             "ProcessType": "Background",
+            # A GUI agent: loading it into a background (ssh) session is not
+            # what "start at login" means for a desktop app.
+            "LimitLoadToSessionType": "Aqua",
             "StandardOutPath": os.path.join(self.log_dir(), "v2.out.log"),
             "StandardErrorPath": os.path.join(self.log_dir(), "v2.err.log"),
         }
@@ -585,6 +686,16 @@ class WindowsTaskBackend(Backend):
     def render(self) -> str:
         spec = self.spec
         command, arguments = spec.program[0], list(spec.program[1:])
+        if spec.restart and os.path.basename(command).lower().startswith("python"):
+            # Task Scheduler's RestartOnFailure covers a task that fails to
+            # *start*, not a process that crashes while the task is running, and
+            # the task is only "done" when its process exits. So the task runs
+            # the monitor instead of the service: the same split Syncthing makes
+            # by keeping its monitor process on Windows and --no-restart under
+            # systemd, which supervises for it.
+            log = os.path.join(self.home, ".crowdgpt", f"{spec.name}.log")
+            arguments = ["-m", "v2.autostart", "supervise", "--log", log,
+                         "--", *spec.program]
         root = ET.Element(f"{{{_TASK_NS}}}Task", {"version": "1.2"})
         info = ET.SubElement(root, f"{{{_TASK_NS}}}RegistrationInfo")
         ET.SubElement(info, f"{{{_TASK_NS}}}Description").text = spec.description
@@ -609,8 +720,9 @@ class WindowsTaskBackend(Backend):
         if spec.restart:
             restart = ET.SubElement(settings, f"{{{_TASK_NS}}}RestartOnFailure")
             ET.SubElement(restart, f"{{{_TASK_NS}}}Interval").text = (
-                f"PT{max(1, spec.restart_delay_s)}S")
-            ET.SubElement(restart, f"{{{_TASK_NS}}}Count").text = "999"
+                windows_restart_interval(spec.restart_delay_s))
+            # Count is xs:unsignedByte, so 1..255; 999 is rejected outright.
+            ET.SubElement(restart, f"{{{_TASK_NS}}}Count").text = "255"
         actions = ET.SubElement(root, f"{{{_TASK_NS}}}Actions",
                                 {"Context": "Author"})
         execute = ET.SubElement(actions, f"{{{_TASK_NS}}}Exec")
@@ -625,6 +737,9 @@ class WindowsTaskBackend(Backend):
         ET.register_namespace("", _TASK_NS)
         body = ET.tostring(root, encoding="unicode")
         return '<?xml version="1.0" encoding="UTF-16"?>\n' + body
+
+    def encode(self, content: str) -> bytes:
+        return content.encode("utf-16")
 
     def write(self, content, *, force: bool, dry_run: bool) -> bool:
         path = self.artifact_path()
@@ -670,10 +785,33 @@ class WindowsTaskBackend(Backend):
 def backend_for(spec: AutostartSpec, *, prefer: str = "auto",
                 home: Optional[str] = None, runner: Optional[Runner] = None,
                 system: Optional[str] = None,
-                config_home: Optional[str] = None) -> Backend:
-    """Pick the mechanism for this platform, or the explicitly requested one."""
+                config_home: Optional[str] = None,
+                strict: bool = True) -> Backend:
+    """Pick the mechanism for this platform, or the explicitly requested one.
+
+    ``strict=False`` allows a backend from another platform. That is only safe
+    for ``render``, which writes nothing and runs nothing: it lets a Linux box
+    generate the artifact for a Mac and check it with that platform's parser,
+    which is how the templates are validated without owning every machine.
+    Installing or removing still requires the right platform.
+    """
     name = (system or platform.system()).lower()
     prefer = prefer.lower()
+    if not strict and prefer != "auto":
+        foreign = {"systemd": lambda: SystemdUserBackend(
+                       spec, home=home, runner=runner,
+                       config_home=config_home),
+                   "xdg": lambda: XdgAutostartBackend(
+                       spec, home=home, runner=runner,
+                       config_home=config_home),
+                   "launchd": lambda: LaunchAgentBackend(spec, home=home,
+                                                         runner=runner),
+                   "schtasks": lambda: WindowsTaskBackend(spec, home=home,
+                                                          runner=runner)}
+        if prefer not in foreign:
+            raise AutostartError(
+                f"unknown backend {prefer!r}; choose from {sorted(foreign)}")
+        return foreign[prefer]()
     choices = {"linux": {"auto", "systemd", "xdg"},
                "darwin": {"auto", "launchd"},
                "windows": {"auto", "schtasks"}}
@@ -843,6 +981,107 @@ def verify_launch(spec: AutostartSpec, *,
     }
 
 
+# -- supervisor ------------------------------------------------------------
+
+SUPERVISE_DEFAULT_RESTARTS = 5
+
+
+def supervise(program: Sequence[str], *, log_path: Optional[str] = None,
+              workdir: Optional[str] = None,
+              env: Optional[Mapping[str, str]] = None,
+              max_restarts: int = SUPERVISE_DEFAULT_RESTARTS,
+              base_delay_s: float = 1.0, max_delay_s: float = 300.0,
+              popen=None, sleep=None, clock=None) -> dict:
+    """Keep ``program`` running, the way a native supervisor would.
+
+    Linux and macOS hand this job to systemd and launchd. Windows Task
+    Scheduler cannot: its ``RestartOnFailure`` fires when the *task* fails to
+    start, not when a process inside it crashes, so a logon task that dies at
+    09:00 stays dead until the next logon. Syncthing ships the same split — a
+    monitor process owns the worker on Windows, ``--no-restart`` under systemd
+    — and this function is that monitor.
+
+    The contract with the child is one exit code: ``RESTART_EXIT_CODE`` means
+    "stop me because I asked" (an upgrade or a config change), so it restarts
+    at once and does not consume the failure budget. Every other non-zero exit
+    is a crash: back off exponentially, and after ``max_restarts`` give up and
+    exit non-zero so the platform supervisor can decide what next.
+    """
+    if not program:
+        raise AutostartError("supervise needs a command to run")
+    if max_restarts < 0:
+        raise AutostartError("max_restarts must not be negative")
+    if base_delay_s < 0 or max_delay_s < 0:
+        raise AutostartError("delays must not be negative")
+    spawn = popen if popen is not None else subprocess.Popen
+    pause = sleep if sleep is not None else time.sleep
+    now = clock if clock is not None else time.monotonic
+    started = now()
+    log_handle = None
+    if log_path:
+        directory = os.path.dirname(os.path.abspath(log_path))
+        os.makedirs(directory, exist_ok=True)
+        log_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+    exit_codes: list = []
+    delays: list = []
+    runs = restarts = requested = 0
+    stopped = "clean"
+    try:
+        while True:
+            runs += 1
+            kwargs = {}
+            if log_handle is not None:
+                kwargs = {"stdout": log_handle, "stderr": subprocess.STDOUT}
+            child = spawn(list(program), cwd=workdir, env=env, **kwargs)
+            try:
+                code = child.wait()
+            except KeyboardInterrupt:
+                # A volunteer pressing Ctrl+C means "stop", not "restart".
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except Exception:  # the child ignored SIGTERM; do not hang
+                    child.kill()
+                exit_codes.append(None)
+                stopped = "interrupted"
+                break
+            exit_codes.append(code)
+            if code == 0:
+                stopped = "clean"
+                break
+            if code == RESTART_EXIT_CODE:
+                requested += 1
+                # Free, but not unbounded: a service that always exits 3 is a
+                # crash loop wearing a hat, and spinning on it burns a core.
+                if requested > max(4, max_restarts * 4):
+                    stopped = "exhausted"
+                    break
+                continue
+            if restarts >= max_restarts:
+                # The budget counts restarts actually performed, so the counter
+                # matches the delays that were waited.
+                stopped = "exhausted"
+                break
+            restarts += 1
+            delay = min(max_delay_s, base_delay_s * (2 ** (restarts - 1)))
+            delays.append(round(delay, 3))
+            pause(delay)
+    finally:
+        if log_handle is not None:
+            log_handle.close()
+    return {
+        "program": list(program),
+        "log": log_path,
+        "runs": runs,
+        "exitCodes": exit_codes,
+        "restarts": restarts,
+        "requestedRestarts": requested,
+        "delays": delays,
+        "stopped": stopped,
+        "seconds": round(now() - started, 3),
+    }
+
+
 # -- command line ----------------------------------------------------------
 
 
@@ -869,6 +1108,9 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="overwrite an existing unit with different content")
     parser.add_argument("--start", action="store_true",
                         help="start it now as well as at login")
+    parser.add_argument("--linger", action="store_true",
+                        help="systemd only: also start at boot, not just at "
+                             "login (loginctl enable-linger)")
     parser.add_argument("--dry-run", action="store_true",
                         help="print what would happen, change nothing")
     parser.add_argument("--timeout", type=float, default=20.0,
@@ -877,12 +1119,55 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _supervise_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m v2.autostart supervise",
+        description="Run a service command and restart it when it fails.")
+    parser.add_argument("--log", default=None,
+                        help="append the service output here")
+    parser.add_argument("--workdir", default=None)
+    parser.add_argument("--max-restarts", type=int,
+                        default=SUPERVISE_DEFAULT_RESTARTS)
+    parser.add_argument("--max-delay", type=float, default=300.0)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER,
+                        help="the service command, after --")
+    return parser
+
+
+def _supervise_main(argv: Sequence[str]) -> int:
+    args = _supervise_parser().parse_args(list(argv))
+    command = list(args.command)
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        print("error: supervise needs a command after --", file=sys.stderr)
+        return 2
+    report = supervise(command, log_path=args.log, workdir=args.workdir,
+                       max_restarts=args.max_restarts,
+                       max_delay_s=args.max_delay)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        for key, value in report.items():
+            print(f"{key}: {value}")
+    return 0 if report.get("stopped") == "clean" else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Supervise runs as a long-lived process under Task Scheduler, so it has its
+    # own parser and is dispatched before the install/uninstall action parser.
+    if argv[:1] == ["supervise"]:
+        return _supervise_main(argv[1:])
     args = _build_parser().parse_args(argv)
     spec = default_spec(port=args.port, host=args.host, python=args.python,
                         workdir=args.workdir, data_dir=args.data_dir)
     try:
-        backend = backend_for(spec, prefer=args.backend)
+        # Rendering is read-only, so it may target another platform; every
+        # other action runs commands and stays on this one.
+        backend = backend_for(spec, prefer=args.backend,
+                              strict=args.action != "render")
     except AutostartError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -891,7 +1176,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                   "content": backend.render()}
     elif args.action == "install":
         report = backend.install(force=args.force, start=args.start,
-                                 dry_run=args.dry_run)
+                                 dry_run=args.dry_run, linger=args.linger)
     elif args.action == "uninstall":
         report = backend.uninstall(dry_run=args.dry_run)
     elif args.action == "status":
@@ -900,7 +1185,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         url = f"http://127.0.0.1:{args.port}/health"
         report = verify_launch(spec, health_url=url, timeout=args.timeout)
     if args.action == "render" and not args.json:
-        print(report["content"])
+        # Write the backend's own bytes, not text: piping the Windows task to a
+        # file must produce the same UTF-16 document install writes.
+        data = backend.encode(report["content"])
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is None:                      # captured by a test
+            sys.stdout.write(report["content"].rstrip("\n") + "\n")
+        else:
+            stream.write(data)
+            stream.flush()
         return 0
     if args.json:
         print(json.dumps(report, indent=2))
