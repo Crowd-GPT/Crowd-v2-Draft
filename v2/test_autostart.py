@@ -453,11 +453,43 @@ class WindowsTest(Base):
         backend = WindowsTaskBackend(self.spec(), home=self.home, runner=runner)
         backend.install()
         self.assertEqual(runner.calls[0][:5],
-                         ("schtasks", "/Create", "/TN", "CrowdGPT v2", "/XML"))
+                         ("schtasks", "/Create", "/TN", "crowdgpt-v2", "/XML"))
         self.assertNotIn("/F", runner.calls[0])
         backend.uninstall()
         self.assertEqual(runner.calls[-1],
-                         ("schtasks", "/Delete", "/TN", "CrowdGPT v2", "/F"))
+                         ("schtasks", "/Delete", "/TN", "crowdgpt-v2", "/F"))
+
+    def test_uninstall_stops_the_running_task_before_removing_it(self):
+        # /Delete unregisters without stopping, which left a live worker behind
+        # while the systemd and launchd uninstalls both stop it.
+        runner = RecordingRunner()
+        backend = WindowsTaskBackend(self.spec(), home=self.home, runner=runner)
+        backend.install()
+        backend.uninstall()
+        self.assertEqual(runner.calls[-2], ("schtasks", "/End", "/TN",
+                                            "crowdgpt-v2"))
+        self.assertEqual([c[1] for c in runner.calls[-2:]], ["/End", "/Delete"])
+
+    def test_a_task_that_was_not_running_is_still_uninstalled(self):
+        runner = RecordingRunner(
+            default=Result((), 0, ""),
+            answers={"schtasks /End /TN crowdgpt-v2": Result(
+                (), 1, "", 'ERROR: The task "crowdgpt-v2" is not currently '
+                          'running.')},
+        )
+        backend = WindowsTaskBackend(self.spec(), home=self.home, runner=runner)
+        backend.install()
+        report = backend.uninstall()
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertTrue(any("nothing to stop" in w for w in report["warnings"]))
+        self.assertFalse(os.path.exists(backend.artifact_path()))
+
+    def test_the_task_name_comes_from_the_spec(self):
+        runner = RecordingRunner()
+        backend = WindowsTaskBackend(self.spec(name="crowdgpt-alpha"),
+                                     home=self.home, runner=runner)
+        backend.install()
+        self.assertIn("crowdgpt-alpha", runner.calls[0])
 
     def test_force_overwrites(self):
         runner = RecordingRunner()
@@ -470,7 +502,7 @@ class WindowsTest(Base):
         backend = WindowsTaskBackend(self.spec(), home=self.home, runner=runner)
         backend.install(start=True)
         self.assertEqual(runner.calls[-1], ("schtasks", "/Run", "/TN",
-                                            "CrowdGPT v2"))
+                                            "crowdgpt-v2"))
 
 
 class BackendForTest(Base):

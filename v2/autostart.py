@@ -94,7 +94,6 @@ __all__ = [
 
 DEFAULT_NAME = "crowdgpt-v2"
 MACOS_LABEL = "ai.crowdgpt.v2"
-WINDOWS_TASK = "CrowdGPT v2"
 DEFAULT_PORT = 5007
 # A worker that wants to be restarted (an upgrade, or a config change) exits
 # with this code. Every supervisor has to treat it as a requested stop rather
@@ -443,6 +442,16 @@ class Backend:
         path = self.artifact_path()
         commands = self.uninstall_commands(path=path)
         results = [] if dry_run else [self.runner.run(c) for c in commands]
+        errors, warnings = [], []
+        for command, result in zip(commands, results):
+            if result.ok:
+                continue
+            detail = (result.err or result.out or "").strip()
+            tolerated = self.tolerated_error(detail)
+            if tolerated:
+                warnings.append(tolerated)
+            else:
+                errors.append(f"{' '.join(command)}: {detail or 'failed'}")
         removed = False
         if os.path.exists(path):
             if not dry_run:
@@ -453,6 +462,7 @@ class Backend:
             "dryRun": dry_run,
             "commands": [list(c) for c in commands],
             "results": [r.as_dict() for r in results],
+            "ok": not errors, "errors": errors, "warnings": warnings,
         }
 
     def status(self) -> dict:
@@ -842,17 +852,31 @@ class WindowsTaskBackend(Backend):
             handle.write(content)
         return True
 
+    @property
+    def task(self) -> str:
+        """The task name follows the spec, so two installs can coexist.
+
+        It was a module constant, which meant a second instance could only be
+        installed by editing the source, and uninstall could not tell which
+        task belonged to which configuration.
+        """
+        return self.spec.name
+
     def install_commands(self, *, path: str, force: bool) -> list:
-        command = ["schtasks", "/Create", "/TN", WINDOWS_TASK, "/XML", path]
+        command = ["schtasks", "/Create", "/TN", self.task, "/XML", path]
         if force:
             command.append("/F")
         return [command]
 
     def start_commands(self) -> list:
-        return [["schtasks", "/Run", "/TN", WINDOWS_TASK]]
+        return [["schtasks", "/Run", "/TN", self.task]]
 
     def uninstall_commands(self, *, path: str) -> list:
-        return [["schtasks", "/Delete", "/TN", WINDOWS_TASK, "/F"]]
+        # /Delete removes the registration but does not stop a running
+        # instance, so uninstalling a live worker left the process behind while
+        # systemd (disable --now) and launchd (bootout) both stop it.
+        return [["schtasks", "/End", "/TN", self.task],
+                ["schtasks", "/Delete", "/TN", self.task, "/F"]]
 
     def repeat_force(self, *, written: bool, force: bool) -> bool:
         # schtasks /Create refuses an existing task without /F, and a second
@@ -860,12 +884,15 @@ class WindowsTaskBackend(Backend):
         return force or not written
 
     def tolerated_error(self, err: str) -> str:
-        if "already exists" in err.lower():
+        lowered = err.lower()
+        if "already exists" in lowered:
             return "task already exists, so this is a reinstall"
+        if "not currently running" in lowered or "no running instance" in lowered:
+            return "task was not running, so there was nothing to stop"
         return ""
 
     def status_commands(self) -> list:
-        return [["schtasks", "/Query", "/TN", WINDOWS_TASK, "/FO", "CSV", "/NH"]]
+        return [["schtasks", "/Query", "/TN", self.task, "/FO", "CSV", "/NH"]]
 
     def _status_from(self, installed: bool, answers: list) -> dict:
         report = super()._status_from(installed, answers)
