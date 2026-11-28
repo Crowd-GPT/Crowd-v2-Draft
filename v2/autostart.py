@@ -85,7 +85,7 @@ __all__ = [
     "SystemdUserBackend",
     "WindowsTaskBackend",
     "XdgAutostartBackend",
-    "backend_for",
+    "backend_for", "session_bus_missing",
     "default_data_dir",
     "default_spec",
     "main",
@@ -106,6 +106,26 @@ RESTART_EXIT_CODE = 3
 _NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}$")
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+
+
+_BUS_MESSAGES = ("Failed to connect to bus",
+                 "Failed to connect to user scope bus",
+                 "No medium found",
+                 "DBUS_SESSION_BUS_ADDRESS",
+                 "XDG_RUNTIME_DIR not defined")
+
+
+def session_bus_missing(err: str) -> bool:
+    """Whether stderr says "there is no session bus here".
+
+    systemctl words this differently across versions and hosts: "Failed to
+    connect to bus: Host is down" in a container, "Failed to connect to user
+    scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and
+    $XDG_RUNTIME_DIR not defined" on a headless box, "No medium found" over ssh.
+    All three mean the same thing -- the unit file is installed and correct, but
+    this shell cannot talk to a user manager -- so all three are a warning.
+    """
+    return any(marker in err for marker in _BUS_MESSAGES)
 
 
 class AutostartError(RuntimeError):
@@ -317,6 +337,23 @@ class Backend:
         return []
 
     # -- shared behaviour --------------------------------------------------
+    def repeat_force(self, *, written: bool, force: bool) -> bool:
+        """Whether the install command should replace an existing registration.
+
+        Re-running ``install`` is normal (an upgrade, a changed port) and must
+        not become an error just because the artifact is already right. A
+        backend whose create command refuses an existing entry gets ``force``
+        when the artifact did not change, so the second run is a no-op.
+        """
+        return force
+
+    def tolerated_error(self, err: str) -> str:
+        """A failure that means "already done" rather than "broken".
+
+        Returns the warning suffix, or an empty string when the error is real.
+        """
+        return ""
+
     def encode(self, content: str) -> bytes:
         """The exact bytes this backend writes to disk.
 
@@ -351,7 +388,8 @@ class Backend:
                 dry_run: bool = False, linger: bool = False) -> dict:
         path = self.artifact_path()
         written = self.write(self.render(), force=force, dry_run=dry_run)
-        commands = self.install_commands(path=path, force=force)
+        commands = self.install_commands(
+            path=path, force=self.repeat_force(written=written, force=force))
         if start:
             commands = commands + self.start_commands()
         results = [] if dry_run else [self.runner.run(c) for c in commands]
@@ -373,8 +411,12 @@ class Backend:
             text = f"{' '.join(result.argv)}: {result.err or result.out}".strip()
             # A missing session bus is this shell's limitation, not a broken
             # install: the unit file is on disk and will load at next login.
-            if "Failed to connect to bus" in result.err:
+            if session_bus_missing(result.err):
                 warnings.append(text)
+                continue
+            tolerated = self.tolerated_error(result.err)
+            if tolerated:
+                warnings.append(f"{text} ({tolerated})")
             else:
                 errors.append(text)
         return {
@@ -389,7 +431,10 @@ class Backend:
                        "commands": [list(c) for c in linger_commands],
                        "ok": (all(r.ok for r in linger_results)
                               if linger_results else None)},
-            "ok": written or not commands or not errors,
+            # Writing the file is not the install: an enable that failed
+            # leaves a unit that will not start, and calling that ok is the
+            # kind of reassurance this module exists to avoid.
+            "ok": not errors,
             "errors": errors,
             "warnings": warnings,
         }
@@ -533,8 +578,7 @@ class SystemdUserBackend(Backend):
             enabled, active = answers
             report["enabled"] = enabled.out.strip() or None
             report["active"] = active.out.strip() or None
-            bus = any("Failed to connect to bus" in a.err
-                      or "No medium found" in a.err for a in answers)
+            bus = any(session_bus_missing(a.err) for a in answers)
             report["supervisorAvailable"] = not bus
             if bus:
                 report["warning"] = ("no systemd user bus in this session; the "
@@ -662,6 +706,14 @@ class LaunchAgentBackend(Backend):
     def uninstall_commands(self, *, path: str) -> list:
         return [["launchctl", "bootout", f"{self.domain()}/{self.label}"]]
 
+    def tolerated_error(self, err: str) -> str:
+        # bootstrap on a label that is already loaded fails; that is the
+        # expected result of installing twice, not a broken install.
+        lowered = err.lower()
+        if "already loaded" in lowered or "service already" in lowered:
+            return "already loaded, so this is a reinstall"
+        return ""
+
     def status_commands(self) -> list:
         return [["launchctl", "print", f"{self.domain()}/{self.label}"]]
 
@@ -769,6 +821,16 @@ class WindowsTaskBackend(Backend):
 
     def uninstall_commands(self, *, path: str) -> list:
         return [["schtasks", "/Delete", "/TN", WINDOWS_TASK, "/F"]]
+
+    def repeat_force(self, *, written: bool, force: bool) -> bool:
+        # schtasks /Create refuses an existing task without /F, and a second
+        # install with identical content should simply succeed.
+        return force or not written
+
+    def tolerated_error(self, err: str) -> str:
+        if "already exists" in err.lower():
+            return "task already exists, so this is a reinstall"
+        return ""
 
     def status_commands(self) -> list:
         return [["schtasks", "/Query", "/TN", WINDOWS_TASK, "/FO", "CSV", "/NH"]]

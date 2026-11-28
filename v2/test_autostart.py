@@ -885,5 +885,82 @@ class WindowsRestartIntervalTest(unittest.TestCase):
         self.assertLessEqual(count, 255)
 
 
+class SessionBusWordingTest(unittest.TestCase):
+    """The same situation, four wordings, all of them a warning."""
+
+    MESSAGES = (
+        "Failed to connect to bus: Host is down",
+        "Failed to connect to bus: No medium found",
+        "Failed to connect to user scope bus via local transport: "
+        "$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined "
+        "(consider using --machine=<user>@.host --user to connect to bus of "
+        "other user)",
+        "No such file or directory",
+    )
+
+    def test_the_bus_wordings_are_recognised(self):
+        from v2.autostart import session_bus_missing
+        for message in self.MESSAGES[:3]:
+            with self.subTest(message=message[:40]):
+                self.assertTrue(session_bus_missing(message))
+
+    def test_an_unrelated_error_is_not_a_bus_problem(self):
+        from v2.autostart import session_bus_missing
+        self.assertFalse(session_bus_missing("unit file is invalid"))
+        self.assertFalse(session_bus_missing(self.MESSAGES[3]))
+
+    def test_a_headless_host_still_installs(self):
+        runner = RecordingRunner({"systemctl --user enable crowdgpt-v2.service":
+                                  Result(["systemctl"], 1, "", self.MESSAGES[2]),
+                                  "systemctl --user daemon-reload":
+                                  Result(["systemctl"], 1, "", self.MESSAGES[2])})
+        spec = AutostartSpec(program=(sys.executable, "-m", "v2.service"),
+                             workdir=tempfile.mkdtemp(prefix="autostart-"),
+                             env={})
+        report = SystemdUserBackend(spec, home=spec.workdir,
+                                    runner=runner).install()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(report["warnings"]), 2)
+
+
+class RepeatInstallTest(Base):
+    """Installing twice is normal and must not look like a failure."""
+
+    def test_the_windows_task_is_replaced_without_complaint(self):
+        runner = RecordingRunner()
+        backend = WindowsTaskBackend(self.spec(), home=self.home, runner=runner)
+        first = backend.install()
+        second = backend.install()
+        self.assertTrue(first["ok"] and second["ok"], (first, second))
+        self.assertTrue(first["written"])
+        self.assertFalse(second["written"])       # identical content, no rewrite
+        creates = [call for call in runner.calls if call[1] == "/Create"]
+        self.assertEqual(len(creates), 2)
+        self.assertNotIn("/F", creates[0])
+        self.assertIn("/F", creates[1])           # replaces the existing task
+
+    def test_a_launchd_label_that_is_already_loaded_is_a_warning(self):
+        backend = LaunchAgentBackend(self.spec(), home=self.home,
+                                     runner=RecordingRunner())
+        key = " ".join(["launchctl", "bootstrap", backend.domain(),
+                        backend.artifact_path()])
+        runner = RecordingRunner({key: Result(
+            ["launchctl"], 1, "", "Bootstrap failed: 5: service already loaded")})
+        report = LaunchAgentBackend(self.spec(), home=self.home,
+                                    runner=runner).install()
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any("reinstall" in w for w in report["warnings"]),
+                        report["warnings"])
+
+    def test_a_real_failure_is_still_an_error(self):
+        runner = RecordingRunner({"systemctl --user daemon-reload": Result(
+            ["systemctl"], 1, "", "unit file is invalid")})
+        report = SystemdUserBackend(self.spec(), home=self.home,
+                                    runner=runner).install()
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("invalid" in e for e in report["errors"]))
+
+
 if __name__ == "__main__":
     unittest.main()
