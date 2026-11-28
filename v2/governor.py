@@ -84,7 +84,6 @@ __all__ = [
     "NvidiaProbe",
     "NullProbe",
     "Probe",
-    "host_probe",
     "Sample",
     "TIERS",
 ]
@@ -147,6 +146,14 @@ class Sample:
     cpu_load_per_core: Optional[float] = None
     cpu_pressure: Optional[float] = None
     mem_available_frac: Optional[float] = None
+    # Seconds since the last keyboard or pointer event, where the platform can
+    # say. A person at the machine is a reason to be polite even when nothing
+    # is loaded: a worker that only yields to load still takes frames and fan.
+    idle_seconds: Optional[float] = None
+    # Laptop running on battery, and how much is left. Spending a volunteer's
+    # battery on this round is a choice they did not make.
+    on_battery: Optional[bool] = None
+    battery_pct: Optional[int] = None
     # True when the busy reading was taken after we had been idle long enough
     # for the platform's averaging window to forget our own work.
     attributed: bool = False
@@ -176,6 +183,9 @@ class Sample:
             "cpuLoadPerCore": self.cpu_load_per_core,
             "cpuPressure": self.cpu_pressure,
             "memAvailableFrac": self.mem_available_frac,
+            "idleSeconds": self.idle_seconds,
+            "onBattery": self.on_battery,
+            "batteryPct": self.battery_pct,
             "attributed": self.attributed,
             "errors": list(self.errors),
         }
@@ -549,6 +559,9 @@ class CompositeProbe(Probe):
         for sample in samples:
             for proc in sample.foreign:
                 foreign.setdefault(proc.pid, proc)
+        idles = [s.idle_seconds for s in samples if s.idle_seconds is not None]
+        batteries = [s.battery_pct for s in samples if s.battery_pct is not None]
+        power = [s.on_battery for s in samples if s.on_battery is not None]
         used = [s.gpu_mem_used for s in samples if s.gpu_mem_used]
         total = [s.gpu_mem_total for s in samples if s.gpu_mem_total]
         return Sample(
@@ -560,6 +573,11 @@ class CompositeProbe(Probe):
             cpu_load_per_core=max(loads) if loads else None,
             cpu_pressure=max(pressures) if pressures else None,
             mem_available_frac=min(mems) if mems else None,
+            # The shortest idle time is the strictest reading: if any probe
+            # saw the user move, the user moved.
+            idle_seconds=min(idles) if idles else None,
+            on_battery=(True if any(power) else False) if power else None,
+            battery_pct=min(batteries) if batteries else None,
             attributed=any(s.attributed for s in samples),
             errors=tuple(errors) + tuple(e for s in samples for e in s.errors),
         )
@@ -576,31 +594,6 @@ class NullProbe(Probe):
 
     def sample(self, *, now: float, attributed: bool = False) -> Sample:
         return Sample(at=now, probe=self.name, attributed=True)
-
-
-def host_probe(*, prefer: str = "auto") -> Probe:
-    """Build the probe set that matches this machine.
-
-    ``"auto"`` prefers a vendor GPU probe and always includes the CPU signal,
-    because the CPU is where a game's other half shows up and where a container
-    with no GPU tool still has something to say. ``"cpu"`` forces the portable
-    path; an unknown name is a configuration error rather than a silent
-    fallback.
-    """
-    if prefer not in {"auto", "cpu", "nvidia", "amd"}:
-        raise GovernorError("prefer must be 'auto', 'cpu', 'nvidia' or 'amd'")
-    cpu = CpuProbe()
-    if prefer == "cpu":
-        return cpu
-    candidates = []
-    if prefer in {"auto", "nvidia"}:
-        candidates.append(NvidiaProbe())
-    if prefer in {"auto", "amd"}:
-        candidates.append(AmdProbe())
-    present = [probe for probe in candidates if probe.available()]
-    if not present:
-        return cpu
-    return CompositeProbe(present + [cpu])
 
 
 class Governor:
@@ -626,6 +619,8 @@ class Governor:
     def __init__(self, probe: Optional[Probe] = None, *,
                  mode: str = "active",
                  workload: str = "gpu",
+                 active_idle_s: float = 30.0,
+                 respect_battery: bool = True,
                  duty_max: float = 1.0,
                  duty_present: float = 0.5,
                  duty_min: float = 0.15,
@@ -651,6 +646,8 @@ class Governor:
             raise GovernorError("mode must be 'active', 'monitor' or 'off'")
         if workload not in {"gpu", "cpu"}:
             raise GovernorError("workload must be 'gpu' or 'cpu'")
+        if active_idle_s < 0:
+            raise GovernorError("active_idle_s must not be negative")
         if not 0.0 < duty_min <= duty_present <= duty_max <= 1.0:
             raise GovernorError(
                 "duty levels must satisfy 0 < min <= present <= max <= 1")
@@ -677,6 +674,8 @@ class Governor:
         self.probe = probe if probe is not None else NullProbe()
         self.mode = mode
         self.workload = workload
+        self.active_idle_s = float(active_idle_s)
+        self.respect_battery = bool(respect_battery)
         self.duty_max = float(duty_max)
         self.duty_present = float(duty_present)
         self.duty_min = float(duty_min)
@@ -741,43 +740,66 @@ class Governor:
 
         Rules are ordered by how much they can be trusted. Exact per-process
         activity wins; presence is next; a utilisation reading is only
-        believed when it cannot be our own work (``attributed``); CPU pressure
-        is a proxy but it is never wrong about the machine being busy.
+        believed when it cannot be our own work (``attributed``, or a caller
+        that declared it never touches the GPU); CPU pressure is a proxy but it
+        is never wrong about the machine being busy. Two facts that Linux does
+        not report can only raise the tier: a person at the keyboard, and a
+        laptop running on battery.
         """
         high = self.hysteresis / 2.0
         sm = sample.foreign_sm_pct
-        if sm is not None and sm >= self.foreign_sm_threshold:
-            return 2, f"foreign process at {sm:.0f}% sm"
         mem = sample.foreign_mem_frac
         busy = sample.gpu_busy_pct
-        if (mem is not None and mem >= self.foreign_mem_threshold
-                and busy is not None and busy >= self.busy_threshold - high):
-            return 2, f"foreign process holds {mem:.0%} of VRAM, GPU {busy:.0f}%"
-        if sample.foreign:
-            names = ", ".join(sorted({p.name or str(p.pid) for p in sample.foreign}))
-            return 1, f"{len(sample.foreign)} foreign process(es): {names}"
         # What share of the wall clock is somebody else's GPU work? When we
         # were idle the whole reading is theirs; when we were computing, our
         # own contribution is at most our duty, so the remainder is a lower
         # bound on theirs. A CPU-only workload never touches the GPU at all,
         # which makes the whole reading theirs — this is what lets a numpy
         # worker notice a game on a platform with no per-process counters.
+        share = None
         if busy is not None:
             if self.workload == "cpu" or sample.attributed:
                 share = busy / 100.0
             else:
                 share = max(0.0, busy / 100.0 - self.duty)
-            if share >= self.busy_threshold / 100.0:
-                return 2, f"GPU {busy:.0f}% is not ours ({share:.0%} foreign)"
+
+        tier, reason = 0, "no foreign load"
         load = sample.cpu_load_per_core
-        if load is not None and load >= self.cpu_load_threshold + high / 100.0:
-            return 2, f"CPU load {load:.2f}/core"
         pressure = sample.cpu_pressure
-        if pressure is not None and pressure >= self.cpu_pressure_threshold:
-            return 2, f"CPU pressure {pressure:.0f}%"
-        if load is not None and load >= self.cpu_load_threshold / 2.0:
-            return 1, f"CPU load {load:.2f}/core"
-        return 0, "no foreign load"
+        if sm is not None and sm >= self.foreign_sm_threshold:
+            tier, reason = 2, f"foreign process at {sm:.0f}% sm"
+        elif (mem is not None and mem >= self.foreign_mem_threshold
+              and busy is not None and busy >= self.busy_threshold - high):
+            tier, reason = 2, f"foreign process holds {mem:.0%} of VRAM, GPU {busy:.0f}%"
+        elif sample.foreign:
+            names = ", ".join(sorted({p.name or str(p.pid) for p in sample.foreign}))
+            tier, reason = 1, f"{len(sample.foreign)} foreign process(es): {names}"
+        elif share is not None and share >= self.busy_threshold / 100.0:
+            tier, reason = 2, f"GPU {busy:.0f}% is not ours ({share:.0%} foreign)"
+        elif load is not None and load >= self.cpu_load_threshold + high / 100.0:
+            tier, reason = 2, f"CPU load {load:.2f}/core"
+        elif pressure is not None and pressure >= self.cpu_pressure_threshold:
+            tier, reason = 2, f"CPU pressure {pressure:.0f}%"
+        elif load is not None and load >= self.cpu_load_threshold / 2.0:
+            tier, reason = 1, f"CPU load {load:.2f}/core"
+
+        # A person at the machine owns it, whether or not anything is loaded.
+        # With foreign work as well, step aside rather than half-compete.
+        if (self.active_idle_s > 0 and sample.idle_seconds is not None
+                and sample.idle_seconds < self.active_idle_s):
+            active = f"user active {sample.idle_seconds:.0f}s ago"
+            if tier >= 1 or (share is not None and share >= 0.2):
+                tier = 2
+                reason = f"{active}; {reason}"
+            else:
+                tier = 1
+                reason = active
+        if self.respect_battery and sample.on_battery:
+            if tier == 0:
+                tier, reason = 1, "on battery"
+            else:
+                reason = f"{reason} (on battery)"
+        return tier, reason
 
     def observe(self, sample: Sample) -> None:
         """Apply one sample to the duty cycle."""

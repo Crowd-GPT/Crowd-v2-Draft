@@ -19,8 +19,8 @@ from __future__ import annotations
 import hashlib
 import time
 
-from v2.governor import (ForeignProcess, Governor, NullProbe, Sample,
-                         host_probe)
+from v2.governor import ForeignProcess, Governor, NullProbe, Sample
+from v2.platform_gpu import host_probe
 
 
 def _best(fn, repeats: int = 5) -> float:

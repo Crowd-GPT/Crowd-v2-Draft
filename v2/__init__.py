@@ -94,5 +94,10 @@ from .governor import (  # noqa: F401
     NullProbe,
     Probe,
     Sample,
+)
+from .platform_gpu import (  # noqa: F401
+    MacGpuProbe,
+    WindowsGpuProbe,
     host_probe,
+    platform_probe,
 )

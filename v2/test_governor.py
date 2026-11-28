@@ -21,8 +21,9 @@ from unittest import mock
 
 from v2.governor import (
     AmdProbe, CompositeProbe, CpuProbe, ForeignProcess, Governor, GovernorError,
-    NvidiaProbe, NullProbe, Probe, Sample, TIERS, host_probe,
+    NvidiaProbe, NullProbe, Probe, Sample, TIERS,
 )
+from v2.platform_gpu import host_probe
 
 
 class FakeClock:
