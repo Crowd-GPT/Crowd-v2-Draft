@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#fafaf9;--bg-soft:#fff;--bg-softer:#f0f0ee;--text:#111113;--text-dim:#3a3a40;--text-muted:#6b6b73;--border:#e4e4e1;--border-strong:#d0d0cb;--accent:#16a34a;--accent-dim:#15803d;--warn:#b45309;--err:#dc2626;--err-soft:rgba(220,38,38,.06);--err-border:rgba(220,38,38,.28);--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;--mono:'JetBrains Mono',ui-monospace,Menlo,monospace;--r:6px}
+body.dark{color-scheme:dark;--bg:#1a1a1e;--bg-soft:#242428;--bg-softer:#2e2e33;--text:#e8e8ec;--text-dim:#b8b8be;--text-muted:#888890;--border:#3a3a40;--border-strong:#505058;--accent:#22c55e;--accent-dim:#4ade80;--warn:#fbbf24;--err:#f87171;--err-soft:rgba(248,113,113,.08);--err-border:rgba(248,113,113,.35)}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{height:100%;width:100%}
+body{background:var(--bg);color:var(--text);font-family:var(--sans);display:flex;flex-direction:column;overflow:hidden;font-size:14px;line-height:1.5}
+header{flex:0 0 auto;height:54px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 clamp(12px,2vw,20px);gap:10px}
+.logo{display:flex;align-items:center;gap:9px;min-width:0}
+.logo-img{height:22px;width:auto}
+.logo-fallback{width:24px;height:24px;border:1px solid var(--border-strong);display:none;place-items:center;font-size:13px;font-weight:600}
+.logo-text{font-size:15px;font-weight:600;white-space:nowrap}
+.logo-ver{font-family:var(--mono);font-size:10px;color:var(--text-muted);border:1px solid var(--border);padding:1px 5px;border-radius:3px}
+.header-right{display:flex;align-items:center;gap:8px}
+#user-info{font-family:var(--mono);font-size:11px;color:var(--text-muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.theme-toggle{width:30px;height:30px;display:flex;align-items:center;justify-content:center;background:var(--bg-soft);color:var(--text);border:1px solid var(--border);border-radius:4px;cursor:pointer;font-size:14px;padding:0}
+.theme-toggle:hover{border-color:var(--border-strong)}
+.theme-toggle .icon-sun{display:none}
+body.dark .theme-toggle .icon-sun{display:inline}
+body.dark .theme-toggle .icon-moon{display:none}
+body:not(.dashboard-active) #backend-select,body:not(.dashboard-active) #vram-select,body:not(.dashboard-active) #gpu-select{display:none}
+.backend-select,.lang-select{font-family:var(--sans);font-size:12px;background-color:var(--bg-soft);color:var(--text);border:1px solid var(--border);padding:5px 8px;border-radius:4px;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
+.backend-select:hover,.lang-select:hover{border-color:var(--border-strong)}
+.backend-select:disabled{opacity:.5;cursor:not-allowed}
+body.dark .backend-select,body.dark .lang-select{background-color:var(--bg-soft)!important;color:var(--text)!important;border-color:var(--border-strong)!important}
+main{flex:1 1 auto;min-height:0;overflow-y:auto;padding:clamp(10px,2vw,18px) clamp(12px,2vw,20px)}
+.view{display:none;height:100%;min-height:0}
+.view.active{display:flex;flex-direction:column}
+#view-login.active{flex:1 1 auto;align-items:center;justify-content:center;padding:10px 0;min-height:0}
+.login-box{width:min(380px,100%);max-height:100%;overflow-y:auto;background:var(--bg-soft);border:1px solid var(--border);padding:clamp(14px,2.5vw,24px);border-radius:8px;display:flex;flex-direction:column}
+.auth-screen{display:none;flex-direction:column}
+.auth-screen.active{display:flex}
+.login-box h2{font-size:clamp(17px,3vw,21px);font-weight:600;text-align:center;margin-bottom:3px}
+.login-box h2 .em{color:var(--accent);font-weight:700}
+.login-sub{font-size:12px;color:var(--text-dim);text-align:center;margin-bottom:14px}
+.fg{margin-bottom:9px}
+.fg label{display:block;font-size:9px;color:var(--text-muted);margin-bottom:3px;font-family:var(--mono);text-transform:uppercase}
+input{width:100%;font-family:inherit;font-size:12.5px;background:var(--bg-softer);color:var(--text);border:1px solid var(--border);padding:8px 10px;border-radius:4px;outline:none}
+input:focus{border-color:var(--accent)}
+@font-face{font-family:"Twemoji Country Flags";unicode-range:U+1F1E6-1F1FF,U+1F3F4,U+E0062-E0063,U+E0065,U+E0067,U+E006C,U+E006E,U+E0073-E0074,U+E0077,U+E007F;src:url("https://cdn.jsdelivr.net/npm/country-flag-emoji-polyfill@0.1/dist/TwemojiCountryFlags.woff2") format("woff2");font-display:swap}
+:root{--sans:"Twemoji Country Flags",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+button{font-family:inherit;font-size:12.5px;font-weight:500;cursor:pointer;border-radius:4px;-webkit-appearance:none;appearance:none}
+.btn-primary{background-color:var(--text);color:var(--bg);border:1px solid var(--text);padding:9px 14px}
+.btn-primary:hover:not(:disabled){opacity:.85}
+body.dark .btn-primary{background-color:var(--bg-softer)!important;color:var(--text)!important;border-color:var(--border-strong)!important}
+.btn-danger{background:transparent;color:var(--err);border:1px solid var(--err);padding:9px 14px}
+.btn-danger:hover:not(:disabled){background:var(--err);color:#fff}
+button:disabled{opacity:.4;cursor:not-allowed}
+.auth-btn{width:100%;margin-top:2px}
+.error-box{display:none;margin-top:8px;padding:8px 10px;background:var(--err-soft);border:1px solid var(--err-border);border-left:3px solid var(--err);border-radius:4px;font-size:12px;color:var(--err)}
+.error-box.show{display:block}
+.auth-switch{margin-top:12px;font-size:12px;color:var(--text-muted);text-align:center}
+.auth-switch a{color:var(--accent-dim);cursor:pointer;text-decoration:none}
+.anon-hint{margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);text-align:center}
+.anon-hint a{color:var(--text-dim);cursor:pointer;text-decoration:none}
+.dash{display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0}
+.dash-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.dash-title{font-size:17px;font-weight:600}
+.status-badge{font-family:var(--mono);font-size:10px;padding:3px 10px;border-radius:100px;background:rgba(22,163,74,.08);color:var(--accent-dim);border:1px solid rgba(22,163,74,.35)}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.stat-card{background:var(--bg-soft);border:1px solid var(--border);padding:12px 14px;border-radius:var(--r);min-width:0}
+.stat-val{font-family:var(--mono);font-size:clamp(17px,2.4vw,22px);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.stat-val.accent{color:var(--accent-dim)}
+.stat-lbl{font-size:11px;color:var(--text-muted);margin-top:2px}
+.panel{background:var(--bg-soft);border:1px solid var(--border);border-radius:var(--r);padding:10px 12px}
+.panel.flex{flex:1 1 auto;display:flex;flex-direction:column;min-height:160px}
+.panel-head{display:flex;justify-content:space-between;gap:8px;align-items:center;margin-bottom:8px;font-family:var(--mono);font-size:11px;color:var(--text-muted);flex-wrap:wrap}
+.panel-head .pv{color:var(--text)}
+.progress-track{height:6px;background:var(--bg-softer);border:1px solid var(--border);border-radius:3px;overflow:hidden}
+.progress-fill{height:100%;width:0%;background:var(--accent);transition:width .4s ease}
+.dash-body{display:grid;grid-template-columns:1fr;gap:12px;flex:1 1 auto;min-height:0}
+@media(min-width:800px){.dash-body{grid-template-columns:1fr 1fr}}
+.col{display:flex;flex-direction:column;gap:12px;min-height:0}
+.panel-content{flex:1 1 auto;min-height:0;overflow-y:auto}
+.graph-container{position:relative;height:230px}
+#loss-graph{position:absolute;inset:0;width:100%;height:100%;display:block;transition:opacity .2s}
+#loss-graph.hidden-graph{opacity:0;pointer-events:none}
+.graph-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-family:var(--mono);font-size:11px;transition:opacity .2s}
+.graph-empty.hidden-empty{opacity:0;pointer-events:none}
+.pred-lines{display:flex;flex-direction:column;gap:6px;font-family:var(--mono);font-size:12px}
+.preview-empty{color:var(--text-muted);text-align:center;padding:24px 0;font-size:11px}
+.pred-line{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 8px;border-radius:4px;border:1px solid var(--border);background:var(--bg-softer);animation:lineIn .24s ease}
+@keyframes lineIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.pred-line.good{border-left:3px solid var(--accent)}
+.pred-line.bad{border-left:3px solid var(--err)}
+.pred-main{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;flex:1}
+.pred-text{color:var(--text-dim);font-size:12px;word-break:break-word}
+.pred-token{font-weight:600;padding:1px 5px;border-radius:3px;font-size:12px}
+.good .pred-token{background:rgba(22,163,74,.10);color:var(--accent-dim)}
+.bad .pred-token{background:rgba(220,38,38,.08);color:var(--err)}
+.pred-side{display:flex;align-items:center;gap:8px;color:var(--text-muted);font-size:10px;white-space:nowrap}
+.pred-badge{font-weight:600}
+.good .pred-badge{color:var(--accent-dim)}
+.bad .pred-badge{color:var(--err)}
+.status-strip{font-family:var(--mono);font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 0}
+.ss-event{display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.controls{display:flex;gap:8px;justify-content:flex-end;align-items:center;flex-wrap:wrap}
+.overlay{position:fixed;inset:0;background:rgba(250,250,249,.94);display:flex;align-items:center;justify-content:center;z-index:50;opacity:0;pointer-events:none;transition:opacity .25s}
+body.dark .overlay{background:rgba(26,26,30,.86)}
+.overlay.show{opacity:1;pointer-events:auto}
+.overlay-card{width:min(420px,88vw);background:var(--bg-soft);border:1px solid var(--border);border-radius:8px;padding:22px 24px}
+.overlay-title{font-size:15px;font-weight:600;margin-bottom:4px}
+.overlay-subtitle{font-size:12.5px;color:var(--text-muted);margin-bottom:14px;display:none}
+.overlay-subtitle.show{display:block}
+.overlay-bar{height:10px;background:var(--bg-softer);border:1px solid var(--border);border-radius:5px;overflow:hidden;position:relative}
+.overlay-fill{height:100%;width:0%;background:linear-gradient(90deg,#15803d,#16a34a 55%,#4ade80);transition:width .25s ease}
+.overlay-bar.indet .overlay-fill{width:35%;transition:none;animation:indet 1.15s ease-in-out infinite}
+@keyframes indet{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}
+.overlay-sub{margin-top:10px;font-family:var(--mono);font-size:11px;color:var(--text-muted);display:flex;justify-content:space-between;gap:8px}
+.motd-overlay{position:fixed;top:24px;left:50%;transform:translateX(-50%) translateY(-20px);width:min(520px,92vw);background:var(--bg-soft);border:1px solid var(--border);border-left:4px solid var(--warn);border-radius:6px;padding:16px 20px;box-shadow:0 12px 32px rgba(0,0,0,.08);z-index:200;opacity:0;pointer-events:none;transition:opacity .4s,transform .4s;display:flex;flex-direction:column;gap:12px}
+.motd-overlay.show{opacity:1;pointer-events:auto;transform:translateX(-50%) translateY(0)}
+.motd-header{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.motd-title{font-size:11px;font-weight:600;color:var(--warn);display:flex;align-items:center;gap:8px;font-family:var(--mono);text-transform:uppercase}
+.motd-close{background:transparent;border:1px solid var(--border);color:var(--text-muted);cursor:pointer;font-size:12px;padding:4px 8px;border-radius:4px;font-family:var(--mono)}
+.motd-close:hover{color:var(--text);border-color:var(--border-strong)}
+.motd-text{font-size:13px;color:var(--text-dim);line-height:1.65;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow-y:auto}
+@media(max-width:520px){header{height:auto;flex-wrap:wrap;padding:8px 12px}#user-info{display:none}.controls button{flex:1}}
+.remember{display:flex;align-items:center;gap:7px;margin:2px 0 10px;font-size:12px;color:var(--text-dim);cursor:pointer;user-select:none}.remember input{width:auto;margin:0;cursor:pointer}
+#app-foot{display:none;flex:0 0 auto;padding:6px clamp(12px,2vw,20px);border-top:1px solid var(--border);font-size:11px;color:var(--text-muted);font-family:var(--mono)}body.dashboard-active #app-foot{display:block}#app-foot a{color:var(--accent-dim);cursor:pointer;text-decoration:underline;margin-left:4px}
+.web-warn{background:rgba(217,119,6,.10);color:#b45309;border-color:rgba(217,119,6,.45)}[data-web-conn="retrying"] #web-conn,[data-web-conn="closed"] #web-closed{display:inline-block}.web-banner{flex:0 0 auto;padding:4px clamp(12px,2vw,20px);font-size:11px;font-family:var(--mono);text-align:center;color:#b45309;background:rgba(217,119,6,.08);border-bottom:1px solid var(--border)}
+</style></head>
+<body>
+<header>
+  <div class="logo">
+    <img src="__LOGO__" id="logo-img" data-light="__LOGO__" data-dark="__LOGO_DARK__" class="logo-img" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='grid';">
+    <div class="logo-fallback">C</div>
+    <span class="logo-text">CrowdGPT</span>
+    <span class="logo-ver">v__VERSION__</span>
+  </div>
+  <div class="header-right">
+    <span class="status-badge web-warn" id="web-conn" data-i18n="web_retrying" hidden></span>
+    <span class="status-badge web-warn" id="web-closed" data-i18n="web_closed" hidden></span>
+    <span class="status-badge web-warn" id="web-noauth" data-i18n="web_noauth" hidden></span>
+    <span id="user-info"></span>
+    <select class="backend-select" id="backend-select" disabled></select>
+    <select class="backend-select" id="vram-select" title="Max VRAM to use. Lower = less VRAM, more streaming from RAM (slower). Applies from the next round.">
+      <option value="0">VRAM: Auto</option><option value="3">VRAM ≤ 3 GB</option><option value="4">VRAM ≤ 4 GB</option><option value="5">VRAM ≤ 5 GB</option><option value="6">VRAM ≤ 6 GB</option><option value="8">VRAM ≤ 8 GB</option><option value="10">VRAM ≤ 10 GB</option><option value="12">VRAM ≤ 12 GB</option>
+    </select>
+    <!-- v2.1 GPU SELECTOR -->
+    <select class="backend-select" id="gpu-select" title="GPU to use for training. Multiple GPUs detected; applies from the next round." style="display:none;"></select>
+    <select class="lang-select" id="lang-select">
+      <option value="en">🇬🇧 English</option>
+      <option value="fr">🇫🇷 Français</option>
+      <option value="es">🇪🇸 Español</option>
+      <option value="de">🇩🇪 Deutsch</option>
+      <option value="tr">🇹🇷 Türkçe</option>
+    </select>
+    <button class="theme-toggle" id="theme-toggle"><span class="icon-moon">🌙</span><span class="icon-sun">☀️</span></button>
+  </div>
+</header>
+<div class="web-banner" id="web-http" data-i18n="web_http" hidden></div>
+<main>
+  <div id="view-login" class="view active">
+    <div class="login-box">
+      <div class="auth-screen active" id="screen-login">
+        <h2><span data-i18n="login_pre"></span><span class="em">CrowdGPT</span></h2>
+        <p class="login-sub" data-i18n="login_sub"></p>
+        <div class="fg"><label data-i18n="server_url"></label><input type="text" id="login-server" value="https://server.crowdgpt.net"></div>
+        <div class="fg"><label data-i18n="username"></label><input type="text" id="login-user" autocomplete="username"></div>
+        <div class="fg"><label data-i18n="password"></label><input type="password" id="login-pass" autocomplete="current-password"></div>
+        <label class="remember"><input type="checkbox" id="login-remember"><span data-i18n="remember"></span></label>
+        <div class="error-box" id="login-error"></div>
+        <button id="btn-login" class="btn-primary auth-btn" data-i18n="login_btn"></button>
+        <div class="auth-switch"><span data-i18n="no_account"></span> <a id="go-to-register" data-i18n="register_link"></a></div>
+        <div class="anon-hint"><span data-i18n="anon_preface"></span> <a id="btn-anon" data-i18n="anon_link"></a></div>
+      </div>
+      <div class="auth-screen" id="screen-register">
+        <h2><span data-i18n="register_title_pre"></span><span class="em">CrowdGPT</span></h2>
+        <p class="login-sub" data-i18n="register_sub"></p>
+        <div class="fg"><label data-i18n="server_url"></label><input type="text" id="reg-server" value="https://server.crowdgpt.net"></div>
+        <div class="fg"><label data-i18n="username"></label><input type="text" id="reg-user" autocomplete="username"></div>
+        <div class="fg"><label data-i18n="email"></label><input type="email" id="reg-email" autocomplete="email"></div>
+        <div class="fg"><label data-i18n="password"></label><input type="password" id="reg-pass" autocomplete="new-password"></div>
+        <label class="remember"><input type="checkbox" id="reg-remember"><span data-i18n="remember"></span></label>
+        <div class="error-box" id="reg-error"></div>
+        <button id="btn-register" class="btn-primary auth-btn" data-i18n="register_btn"></button>
+        <div class="auth-switch"><span data-i18n="have_account"></span> <a id="go-to-login" data-i18n="login_link"></a></div>
+      </div>
+    </div>
+  </div>
+  <div id="view-dashboard" class="view">
+    <div class="dash">
+      <div class="dash-head">
+        <span class="dash-title" data-i18n="dash_title"></span>
+        <span class="status-badge" id="status-indicator"></span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-val accent" id="stat-loss">—</div><div class="stat-lbl" data-i18n="loss"></div></div>
+        <div class="stat-card"><div class="stat-val" id="stat-tps">—</div><div class="stat-lbl" data-i18n="tokens_sec"></div></div>
+        <div class="stat-card"><div class="stat-val" id="stat-time">—</div><div class="stat-lbl" data-i18n="time_left"></div></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><span><span data-i18n="round"></span> <span class="pv" id="stat-round">—</span> · <span data-i18n="step"></span> <span class="pv" id="stat-step-cur">0</span>/<span class="pv" id="stat-step-tot">0</span></span><span class="pv" id="progress-text">0%</span></div>
+        <div class="progress-track"><div class="progress-fill" id="progress-bar"></div></div>
+      </div>
+      <div class="dash-body">
+        <div class="col"><div class="panel flex">
+          <div class="panel-head"><span data-i18n="loss_history"></span><span class="pv" id="graph-last"></span></div>
+          <div class="graph-container"><canvas id="loss-graph"></canvas><div class="graph-empty" id="graph-empty" data-i18n="waiting_data"></div></div>
+        </div></div>
+        <div class="col"><div class="panel flex">
+          <div class="panel-head"><span data-i18n="model_thoughts"></span><span class="pv" id="preview-step">—</span></div>
+          <div class="panel-content"><div id="model-preview" class="pred-lines"><div class="preview-empty" data-i18n="waiting_preview"></div></div></div>
+        </div></div>
+      </div>
+      <div class="status-strip"><span class="ss-event" id="status-event"></span></div>
+      <div class="controls">
+        <button id="btn-start" class="btn-primary" data-i18n="start"></button>
+        <button id="btn-stop" class="btn-danger" data-i18n="stop" disabled></button>
+      </div>
+    </div>
+  </div>
+</main>
+<footer id="app-foot"></footer>
+<div class="overlay" id="overlay"><div class="overlay-card">
+  <div class="overlay-title" id="overlay-title"></div>
+  <div class="overlay-subtitle" id="overlay-subtitle"></div>
+  <div class="overlay-bar" id="overlay-bar"><div class="overlay-fill" id="overlay-fill"></div></div>
+  <div class="overlay-sub"><span id="overlay-pct"></span><span id="overlay-mb"></span></div>
+</div></div>
+<div class="motd-overlay" id="motd-overlay">
+  <div class="motd-header">
+    <div class="motd-title">⚠️ <span data-i18n="motd_title">System Notice</span></div>
+    <button class="motd-close" id="motd-close" data-i18n="close">Close</button>
+  </div>
+  <div class="motd-text" id="motd-text"></div>
+</div>
+<script>
+const I18N={
+en:{login_pre:"Sign in to ",login_sub:"Welcome back to the swarm.",register_title_pre:"Join ",register_sub:"Create your account.",server_url:"Server address",username:"Username",password:"Password",email:"Email",login_btn:"Log in",register_btn:"Create account",no_account:"No account?",register_link:"Create one",have_account:"Already registered?",login_link:"Log in",anon_preface:"Stay anonymous?",anon_link:"Skip and contribute anonymously",dash_title:"Training",loss:"Loss",tokens_sec:"Tokens/sec",time_left:"Time left",round:"Round",step:"Step",loss_history:"Loss history",waiting_data:"Waiting for data…",model_thoughts:"Model Predictions",waiting_preview:"Waiting for first prediction…",idle:"Idle",training:"Training…",waiting:"Waiting…",uploading:"Uploading…",downloading:"Downloading…",preparing:"Preparing…",calibrating:"Calibrating…",dl_weights:"Downloading weights…",wait_coord:"Waiting for coordinator…",wait_coord_sub:"This can take a few minutes.",start:"Start training",stop:"Stop",err_invalid_credentials:"Invalid username or password.",err_username_taken:"Username taken.",err_email_taken:"Email already registered.",err_weak_password:"Password must be ≥6 chars.",err_invalid_input:"Check your input.",err_login_failed:"Login failed.",err_register_failed:"Registration failed.",err_network:"Cannot reach server.",motd_title:"System Notice",close:"Close",remember:"Remember me",not_user:"Not {u}?",logout:"Log out",anon_session:"Training anonymously.",login_instead:"Log in",web_retrying:"Disconnected, retrying…",web_closed:"Disconnected, reload the page",web_noauth:"Unauthenticated",web_http:"Unencrypted HTTP connection."},
+fr:{login_pre:"Connexion à ",login_sub:"Bon retour parmi nous.",register_title_pre:"Rejoignez ",register_sub:"Créez votre compte.",server_url:"Adresse",username:"Nom d'utilisateur",password:"Mot de passe",email:"E-mail",login_btn:"Se connecter",register_btn:"Créer le compte",no_account:"Pas de compte ?",register_link:"Créer un compte",have_account:"Déjà inscrit ?",login_link:"Se connecter",anon_preface:"Rester anonyme ?",anon_link:"Continuer anonymement",dash_title:"Entraînement",loss:"Perte",tokens_sec:"Tokens/sec",time_left:"Reste",round:"Manche",step:"Étape",loss_history:"Historique",waiting_data:"En attente…",model_thoughts:"Prédictions",waiting_preview:"En attente…",idle:"Inactif",training:"Entraînement…",waiting:"Attente…",uploading:"Envoi…",downloading:"Téléchargement…",preparing:"Préparation…",calibrating:"Calibration…",dl_weights:"Téléchargement des poids…",wait_coord:"Attente du coordinateur…",wait_coord_sub:"Cela peut prendre quelques minutes.",start:"Démarrer",stop:"Arrêter",err_invalid_credentials:"Identifiants invalides.",err_username_taken:"Nom pris.",err_email_taken:"E-mail déjà enregistré.",err_weak_password:"Mot de passe ≥6 caractères.",err_invalid_input:"Vérifiez la saisie.",err_login_failed:"Échec de connexion.",err_register_failed:"Échec d'inscription.",err_network:"Serveur injoignable.",motd_title:"Avis système",close:"Fermer",remember:"Se souvenir de moi",not_user:"Pas {u} ?",logout:"Se déconnecter",anon_session:"Entraînement anonyme.",login_instead:"Se connecter",web_retrying:"Déconnecté, nouvelle tentative…",web_closed:"Déconnecté, rechargez la page",web_noauth:"Sans authentification",web_http:"Connexion HTTP non chiffrée."},
+es:{login_pre:"Inicia sesión en ",login_sub:"Bienvenido de vuelta.",register_title_pre:"Únete a ",register_sub:"Crea tu cuenta.",server_url:"Servidor",username:"Usuario",password:"Contraseña",email:"Correo",login_btn:"Iniciar sesión",register_btn:"Crear cuenta",no_account:"¿Sin cuenta?",register_link:"Crear una",have_account:"¿Registrado?",login_link:"Iniciar sesión",anon_preface:"¿Anónimo?",anon_link:"Continuar anónimamente",dash_title:"Entrenamiento",loss:"Pérdida",tokens_sec:"Tokens/seg",time_left:"Queda",round:"Ronda",step:"Paso",loss_history:"Historial",waiting_data:"Esperando…",model_thoughts:"Predicciones",waiting_preview:"Esperando…",idle:"Inactivo",training:"Entrenando…",waiting:"Esperando…",uploading:"Subiendo…",downloading:"Descargando…",preparing:"Preparando…",calibrating:"Calibrando…",dl_weights:"Descargando pesos…",wait_coord:"Esperando coordinador…",wait_coord_sub:"Puede tardar unos minutos.",start:"Iniciar",stop:"Detener",err_invalid_credentials:"Credenciales inválidas.",err_username_taken:"Usuario en uso.",err_email_taken:"Correo ya registrado.",err_weak_password:"Contraseña ≥6 caracteres.",err_invalid_input:"Revisa los datos.",err_login_failed:"Falló el inicio de sesión.",err_register_failed:"Falló el registro.",err_network:"Servidor inaccesible.",motd_title:"Aviso",close:"Cerrar",remember:"Recordarme",not_user:"¿No eres {u}?",logout:"Cerrar sesión",anon_session:"Entrenando de forma anónima.",login_instead:"Iniciar sesión",web_retrying:"Desconectado, reintentando…",web_closed:"Desconectado, recarga la página",web_noauth:"Sin autenticación",web_http:"Conexión HTTP sin cifrar."},
+de:{login_pre:"Anmelden bei ",login_sub:"Willkommen zurück.",register_title_pre:"Tritt ",register_sub:"Erstelle dein Konto.",server_url:"Serveradresse",username:"Benutzername",password:"Passwort",email:"E-Mail",login_btn:"Anmelden",register_btn:"Konto erstellen",no_account:"Kein Konto?",register_link:"Erstellen",have_account:"Bereits registriert?",login_link:"Anmelden",anon_preface:"Anonym bleiben?",anon_link:"Anonym fortfahren",dash_title:"Training",loss:"Verlust",tokens_sec:"Tokens/Sek",time_left:"Rest",round:"Runde",step:"Schritt",loss_history:"Verlauf",waiting_data:"Warte…",model_thoughts:"Vorhersagen",waiting_preview:"Warte…",idle:"Bereit",training:"Training…",waiting:"Warten…",uploading:"Upload…",downloading:"Herunterladen…",preparing:"Vorbereitung…",calibrating:"Kalibrierung…",dl_weights:"Gewichte werden geladen…",wait_coord:"Warte auf Koordinator…",wait_coord_sub:"Kann ein paar Minuten dauern.",start:"Training starten",stop:"Stopp",err_invalid_credentials:"Ungültig.",err_username_taken:"Benutzername vergeben.",err_email_taken:"E-Mail bereits registriert.",err_weak_password:"Passwort ≥6 Zeichen.",err_invalid_input:"Eingabe prüfen.",err_login_failed:"Anmeldung fehlgeschlagen.",err_register_failed:"Registrierung fehlgeschlagen.",err_network:"Server nicht erreichbar.",motd_title:"Systemmeldung",close:"Schließen",remember:"Angemeldet bleiben",not_user:"Nicht {u}?",logout:"Abmelden",anon_session:"Anonymes Training.",login_instead:"Anmelden",web_retrying:"Getrennt, neuer Versuch…",web_closed:"Getrennt, Seite neu laden",web_noauth:"Ohne Authentifizierung",web_http:"Unverschlüsselte HTTP-Verbindung."},
+tr:{login_pre:"Giriş yap: ",login_sub:"Sürüye hoş geldin.",register_title_pre:"Katıl: ",register_sub:"Hesabını oluştur.",server_url:"Sunucu",username:"Kullanıcı adı",password:"Şifre",email:"E-posta",login_btn:"Giriş yap",register_btn:"Hesap oluştur",no_account:"Hesap yok mu?",register_link:"Oluştur",have_account:"Kayıtlı mısın?",login_link:"Giriş yap",anon_preface:"Anonim kal?",anon_link:"Anonim devam et",dash_title:"Eğitim",loss:"Kayıp",tokens_sec:"Token/sn",time_left:"Kalan",round:"Tur",step:"Adım",loss_history:"Geçmiş",waiting_data:"Bekleniyor…",model_thoughts:"Tahminler",waiting_preview:"Bekleniyor…",idle:"Boşta",training:"Eğitiliyor…",waiting:"Bekleniyor…",uploading:"Yükleniyor…",downloading:"İndiriliyor…",preparing:"Hazırlanıyor…",calibrating:"Kalibre ediliyor…",dl_weights:"Ağırlıklar yükleniyor…",wait_coord:"Koordinatör bekleniyor…",wait_coord_sub:"Birkaç dakika sürebilir.",start:"Eğitimi başlat",stop:"Durdur",err_invalid_credentials:"Geçersiz.",err_username_taken:"Kullanıcı adı alınmış.",err_email_taken:"E-posta kayıtlı.",err_weak_password:"Şifre ≥6 karakter.",err_invalid_input:"Girdiyi kontrol et.",err_login_failed:"Giriş başarısız.",err_register_failed:"Kayıt başarısız.",err_network:"Sunucuya ulaşılamıyor.",motd_title:"Sistem Uyarısı",close:"Kapat",remember:"Beni hatırla",not_user:"{u} değil misin?",logout:"Çıkış yap",anon_session:"Anonim eğitim.",login_instead:"Giriş yap",web_retrying:"Bağlantı koptu, yeniden deneniyor…",web_closed:"Bağlantı koptu, sayfayı yenileyin",web_noauth:"Kimlik doğrulama yok",web_http:"Şifrelenmemiş HTTP bağlantısı."}
+};
+let lang='en',statusKey='idle';
+const lossHistory=[];const MAXP=80;
+function t(k){return (I18N[lang]&&I18N[lang][k])||I18N.en[k]||k}
+function applyT(){document.querySelectorAll('[data-i18n]').forEach(e=>e.textContent=t(e.getAttribute('data-i18n')));document.getElementById('status-indicator').textContent=t(statusKey);if(window.renderFoot)renderFoot()}
+document.getElementById('lang-select').addEventListener('change',e=>{lang=e.target.value;applyT()});
+function showAuthScreen(name){document.querySelectorAll('.auth-screen').forEach(s=>s.classList.remove('active'));document.getElementById('screen-'+name).classList.add('active');document.getElementById('login-error').classList.remove('show');document.getElementById('reg-error').classList.remove('show')}
+document.getElementById('go-to-register').addEventListener('click',e=>{e.preventDefault();showAuthScreen('register')});
+document.getElementById('go-to-login').addEventListener('click',e=>{e.preventDefault();showAuthScreen('login')});
+function callApi(n,...a){if(window.pywebview&&window.pywebview.api&&window.pywebview.api[n]){window.pywebview.api[n](...a);return true}return false}
+window.addEventListener('pywebviewready',()=>callApi('get_backends'));
+document.getElementById('vram-select').addEventListener('change',e=>{callApi('set_vram',parseFloat(e.target.value)||0)});
+// v2.1 GPU SELECTOR
+document.getElementById('gpu-select').addEventListener('change',e=>{const v=parseInt(e.target.value,10);if(!isNaN(v))callApi('set_gpu',v)});
+document.getElementById('backend-select').addEventListener('change',e=>{const nb=e.target.value;if(nb===window._currentBackend)return;callApi('set_backend',nb);});
+document.getElementById('btn-login').addEventListener('click',()=>{const srv=document.getElementById('login-server').value.trim();const u=document.getElementById('login-user').value.trim();const p=document.getElementById('login-pass').value;if(!u||!p){showLoginError('err_invalid_credentials');return}document.getElementById('login-error').classList.remove('show');document.getElementById('btn-login').disabled=true;callApi('login',srv,u,p,document.getElementById('login-remember').checked)});
+document.getElementById('btn-register').addEventListener('click',()=>{const srv=document.getElementById('reg-server').value.trim();const u=document.getElementById('reg-user').value.trim();const email=document.getElementById('reg-email').value.trim();const p=document.getElementById('reg-pass').value;if(!u||!email||!p){showRegError('err_invalid_input');return}document.getElementById('reg-error').classList.remove('show');document.getElementById('btn-register').disabled=true;callApi('register',srv,u,email,p,document.getElementById('reg-remember').checked)});
+document.getElementById('btn-anon').addEventListener('click',e=>{e.preventDefault();callApi('login_anon')});
+// v2.1 button state machine — prevents lost clicks during teardown
+let _trainState = 'idle';  // 'idle' | 'starting' | 'running' | 'stopping'
+document.getElementById('btn-start').addEventListener('click',()=>{
+    if(_trainState !== 'idle') return;
+    _trainState = 'starting';
+    document.getElementById('btn-start').disabled = true;
+    document.getElementById('btn-stop').disabled = false;
+    if(!callApi('start')){
+        _trainState = 'idle';
+        document.getElementById('btn-start').disabled = false;
+        document.getElementById('btn-stop').disabled = true;
+    }
+});
+document.getElementById('btn-stop').addEventListener('click',()=>{
+    if(_trainState !== 'starting' && _trainState !== 'running') return;
+    _trainState = 'stopping';
+    document.getElementById('btn-stop').disabled = true;
+    callApi('stop');
+});
+function showLoginError(code){const el=document.getElementById('login-error');el.textContent=t(code);el.classList.add('show');document.getElementById('btn-login').disabled=false}
+function showRegError(code){const el=document.getElementById('reg-error');el.textContent=t(code);el.classList.add('show');document.getElementById('btn-register').disabled=false}
+function mb(b){return (b/1048576).toFixed(1)}
+function overlayShow(d){document.getElementById('overlay').classList.add('show');document.getElementById('overlay-title').textContent=t(d.title_key);const s=document.getElementById('overlay-subtitle');if(d.subtitle_key){s.textContent=t(d.subtitle_key);s.classList.add('show')}else{s.classList.remove('show')}const b=document.getElementById('overlay-bar');b.classList.toggle('indet',!!d.indeterminate);document.getElementById('overlay-fill').style.width=d.indeterminate?'':'0%'}
+function overlayHide(){document.getElementById('overlay').classList.remove('show')}
+function drawGraph(){const c=document.getElementById('loss-graph');if(!c)return;const empty=document.getElementById('graph-empty');if(lossHistory.length<2){c.classList.add('hidden-graph');if(empty)empty.classList.remove('hidden-empty');return}c.classList.remove('hidden-graph');if(empty)empty.classList.add('hidden-empty');const rect=c.getBoundingClientRect();const W=rect.width,H=rect.height;if(W<10||H<10){requestAnimationFrame(drawGraph);return}const ctx=c.getContext('2d');const dpr=window.devicePixelRatio||1;c.width=Math.round(W*dpr);c.height=Math.round(H*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);const data=lossHistory.slice(-MAXP);const mn=Math.min(...data),mx=Math.max(...data),range=(mx-mn)||1;const pad=6,pH=H-pad*2,pW=W-pad*2,st=pW/(data.length-1);const isDark=document.body.classList.contains('dark');ctx.strokeStyle=isDark?'rgba(255,255,255,.06)':'rgba(17,17,19,.07)';for(let g=1;g<4;g++){const y=pad+pH*g/4;ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(pad+pW,y);ctx.stroke()}const pt=i=>[pad+i*st,pad+pH-(data[i]-mn)/range*pH];ctx.beginPath();data.forEach((v,i)=>{const[x,y]=pt(i);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.lineTo(pad+pW,pad+pH);ctx.lineTo(pad,pad+pH);ctx.closePath();const gr=ctx.createLinearGradient(0,0,0,H);gr.addColorStop(0,isDark?'rgba(34,197,94,.20)':'rgba(22,163,74,.16)');gr.addColorStop(1,'rgba(22,163,74,0)');ctx.fillStyle=gr;ctx.fill();ctx.beginPath();data.forEach((v,i)=>{const[x,y]=pt(i);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.strokeStyle=isDark?'#22c55e':'#16a34a';ctx.lineWidth=1.5;ctx.stroke()}
+window.handleEvent=function(ev,data){
+if(ev==='login_success'){document.getElementById('view-login').classList.remove('active');document.getElementById('view-dashboard').classList.add('active');document.body.classList.add('dashboard-active');document.getElementById('user-info').textContent=data.username;window._user=data.username;_trainState='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;renderFoot();document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;requestAnimationFrame(drawGraph)}
+else if(ev==='login_error'){const code=data.code||'err_invalid_credentials';const map={invalid_credentials:'err_invalid_credentials',login_failed:'err_login_failed',username_taken:'err_username_taken',email_taken:'err_email_taken',weak_password:'err_weak_password',invalid_input:'err_invalid_input',register_failed:'err_register_failed',network:'err_network'};const tk=map[code]||'err_login_failed';const loginActive=document.getElementById('screen-login').classList.contains('active');if(loginActive)showLoginError(tk);else showRegError(tk)}
+else if(ev==='started'){_trainState='starting';document.getElementById('btn-start').disabled=true;document.getElementById('btn-stop').disabled=false}
+else if(ev==='stopped'){_trainState='stopping';document.getElementById('btn-stop').disabled=true}
+else if(ev==='start_refused'){_trainState='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true}
+else if(ev==='logged_out'){document.getElementById('view-dashboard').classList.remove('active');document.getElementById('view-login').classList.add('active');document.body.classList.remove('dashboard-active');document.getElementById('user-info').textContent='';window._user=null;renderFoot();_trainState='idle';statusKey='idle';document.getElementById('btn-start').disabled=false;document.getElementById('btn-stop').disabled=true;lossHistory.length=0;['stat-loss','stat-tps','stat-time','stat-round'].forEach(i=>document.getElementById(i).textContent='—');['stat-step-cur','stat-step-tot'].forEach(i=>document.getElementById(i).textContent='0');document.getElementById('progress-bar').style.width='0%';document.getElementById('progress-text').textContent='0%';document.getElementById('graph-last').textContent='';document.getElementById('status-event').textContent='';overlayHide();document.getElementById('login-pass').value='';document.getElementById('btn-login').disabled=false;document.getElementById('btn-register').disabled=false;showAuthScreen('login');applyT();requestAnimationFrame(drawGraph)}
+else if(ev==='log'){document.getElementById('status-event').textContent=data}
+else if(ev==='backends'){const sel=document.getElementById('backend-select');sel.innerHTML='';window._currentBackend=data.current;const order=[{key:'cuda',label:'CUDA (NVIDIA)'},{key:'rocm',label:'ROCm (AMD)'},{key:'mps',label:'MPS (Apple)'},{key:'xpu',label:'XPU (Intel)'},{key:'directml',label:'DirectML (Windows)'},{key:'cpu',label:'CPU'}];order.forEach(bk=>{const opt=document.createElement('option');opt.value=bk.key;opt.textContent=bk.label;opt.disabled=!data.available[bk.key];if(bk.key===data.current)opt.selected=true;sel.appendChild(opt)});sel.disabled=false}
+else if(ev==='vram'){const vs=document.getElementById('vram-select');if(vs){const vv=String(Math.round(data.current||0));vs.value=[...vs.options].some(o=>o.value===vv)?vv:'0'}}
+else if(ev==='gpus'){const sel=document.getElementById('gpu-select');if(!sel)return;const gpus=(data&&data.list)||[];if(gpus.length<=1){sel.style.display='none';return}sel.style.display='';sel.innerHTML='';gpus.forEach(g=>{const opt=document.createElement('option');opt.value=String(g.idx);const warn=g.arch_ok?'':'⚠️ ';opt.textContent=`${warn}GPU ${g.idx}: ${g.name} (${g.vram_gb} GB)`;if(g.idx===data.current)opt.selected=true;if(!g.arch_ok)opt.style.color='var(--warn)';sel.appendChild(opt)})}
+else if(ev==='overlay_show'){overlayShow(data)}
+else if(ev==='overlay_progress'){const bar=document.getElementById('overlay-bar');if(data.total>0){bar.classList.remove('indet');const pct=Math.min(100,data.done/data.total*100);document.getElementById('overlay-fill').style.width=pct+'%';document.getElementById('overlay-pct').textContent=pct.toFixed(1)+'%';document.getElementById('overlay-mb').textContent=mb(data.done)+' / '+mb(data.total)+' MB'}}
+else if(ev==='overlay_hide'){overlayHide()}
+else if(ev==='cal_stats'||ev==='stats'){const loss=Number(data.loss);const tps=Number(data.tps);const step=Number(data.step);const target=ev==='cal_stats'?Number(data.total):Number(data.target);const tl=Number(data.time_left);if(isFinite(loss)){document.getElementById('stat-loss').textContent=loss.toFixed(4);document.getElementById('graph-last').textContent=loss.toFixed(4);if(loss>0){lossHistory.push(loss);if(lossHistory.length>MAXP*2)lossHistory.splice(0,lossHistory.length-MAXP*2)}}if(isFinite(tps))document.getElementById('stat-tps').textContent=Math.round(tps);if(isFinite(tl))document.getElementById('stat-time').textContent=Math.round(tl)+'m';document.getElementById('stat-round').textContent=ev==='cal_stats'?'—':(data.round!=null?data.round:'—');document.getElementById('stat-step-cur').textContent=isFinite(step)?step:0;document.getElementById('stat-step-tot').textContent=isFinite(target)?target:0;const pct=(isFinite(step)&&isFinite(target)&&target>0)?Math.min(100,(step/target)*100):0;document.getElementById('progress-bar').style.width=pct+'%';document.getElementById('progress-text').textContent=pct.toFixed(1)+'%';requestAnimationFrame(drawGraph)}
+else if(ev==='model_preview'){const container=document.getElementById('model-preview');const stepEl=document.getElementById('preview-step');if(!container||!stepEl)return;stepEl.textContent='Step '+data.step;let html='';if(data.cards&&data.cards.length>0){data.cards.forEach(card=>{const cls=card.match?'good':'bad';const badge=card.match?'✓':'✗';const prob=(typeof card.prob==='number'&&isFinite(card.prob))?(card.prob*100).toFixed(1)+'%':'';html+='<div class="pred-line '+cls+'"><div class="pred-main"><span class="pred-text">'+escapeHtml(card.context)+'</span><span class="pred-token">'+escapeHtml(card.pred)+'</span></div><div class="pred-side"><span class="pred-badge">'+badge+'</span><span>target: '+escapeHtml(card.target)+'</span><span>'+prob+'</span></div></div>'})}else{html='<div class="preview-empty">'+escapeHtml(t('waiting_preview'))+'</div>'}container.innerHTML=html}
+else if(ev==='status'){
+    statusKey=data;
+    document.getElementById('status-indicator').textContent=t(statusKey);
+    if(data==='training'||data==='idle'||data==='calibrating'||data==='preparing')overlayHide();
+    if(data==='idle'){
+        _trainState = 'idle';
+        document.getElementById('btn-start').disabled = false;
+        document.getElementById('btn-stop').disabled = true;
+    } else if(_trainState === 'starting' || _trainState === 'running'){
+        _trainState = 'running';
+    }
+}
+};
+function renderFoot(){const f=document.getElementById('app-foot');if(!f)return;const u=window._user;if(!u){f.innerHTML='';return}if(u==='anonymous')f.innerHTML=escapeHtml(t('anon_session'))+' <a id="btn-logout">'+escapeHtml(t('login_instead'))+'</a>';else f.innerHTML=escapeHtml(t('not_user').replace('{u}',u))+' <a id="btn-logout">'+escapeHtml(t('logout'))+'</a>'}
+document.getElementById('app-foot').addEventListener('click',e=>{if(e.target&&e.target.id==='btn-logout'){e.preventDefault();callApi('logout')}});
+function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+window.addEventListener('resize',()=>requestAnimationFrame(drawGraph));
+function updateLogo(){try{const img=document.getElementById('logo-img');if(!img)return;const isDark=document.body.classList.contains('dark');const src=isDark?img.getAttribute('data-dark'):img.getAttribute('data-light');if(src&&src.length>30)img.src=src}catch(e){}}
+(function(){try{const saved=localStorage.getItem('crowdgpt-theme');const prefersDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;if(saved==='dark'||(!saved&&prefersDark))document.body.classList.add('dark');updateLogo()}catch(e){}const tbtn=document.getElementById('theme-toggle');if(tbtn){tbtn.addEventListener('click',function(){document.body.classList.toggle('dark');try{localStorage.setItem('crowdgpt-theme',document.body.classList.contains('dark')?'dark':'light')}catch(e){}updateLogo();requestAnimationFrame(drawGraph)})}})();
+if(window.__CROWD_WEB__){const w=window.__CROWD_WEB__,local=/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(location.hostname);if(w.auth==='none'&&!w.loopback)document.getElementById('web-noauth').hidden=false;if(location.protocol==='http:'&&!local)document.getElementById('web-http').hidden=false}
+applyT();
+(function(){const key='crowdgpt_motd_last_day';const today=new Date().toISOString().slice(0,10);let last=null;try{last=localStorage.getItem(key)}catch(e){}if(last===today)return;fetch('https://raw.githubusercontent.com/Vxtzq/CrowdGPT/main/docs/motd.txt').then(r=>r.ok?r.text():'').then(text=>{text=(text||'').trim();if(!text)return;document.getElementById('motd-text').textContent=text;document.getElementById('motd-overlay').classList.add('show');try{localStorage.setItem(key,today)}catch(e){}}).catch(()=>{})})();
+document.getElementById('motd-close').addEventListener('click',()=>document.getElementById('motd-overlay').classList.remove('show'));
+</script></body></html>

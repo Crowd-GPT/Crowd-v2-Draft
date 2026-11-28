@@ -1,0 +1,6199 @@
+#!/usr/bin/env python3
+"""
+CrowdGPT Server - Continuous FL Coordinator (Matchmaking Pools)
+
+v2.3 — strict pooling, mandatory cross-check, FP32-first, solo-pool re-matching:
+  - Pools require EXACT backend match.
+  - Optimizer matching normalizes aliases (adamw32/adamw_fp32/adamw → adamw_fp32,
+    adamw8/adamw_8bit/8bit → adamw8bit) and allows fp32/8bit AdamW to mix
+    in the same pool ('any' stays a wildcard on both sides). Real divergence
+    is caught by the mandatory cross-check (5x threshold).
+  - Autocast matching is ASYMMETRIC:
+      * FP32 pools accept any compatible client (bf16 joiners are forced to
+        fp32 training via the task payload's crossCheck.targetAutocast).
+      * BF16 pools accept only bf16-native clients.
+  - Cross-check is MANDATORY. Pools that can't be verified are discarded.
+  - Threshold: 5× core_dist or 2% floor (whichever is larger).
+  - Matchmaking priority: FP32 forming pools > BF16 forming pools >
+    new pool with client's native autocast.
+  - v2.3: solo forming pools are re-matched on every poll (client escapes
+    to a better-compatible pool immediately). Training pools and forming
+    pools with 2+ clients remain locked.
+  - Solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S (default 30 min).
+  - Solo FP32 pools dissolve after FP32_SOLO_DISSOLVE_S (default 60 min).
+"""
+
+import os as _cap_os
+# Containers with a low pids.max die with "libgomp: Thread creation failed" + heap corruption when
+# torch/OpenMP spawn too many threads. Cap them BEFORE torch/numpy load. Raise with CROWDGPT_TORCH_THREADS.
+_CAP_N = _cap_os.environ.get("CROWDGPT_TORCH_THREADS", "4")
+for _k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    _cap_os.environ.setdefault(_k, _CAP_N)
+
+# ==================================================================
+# VOCAB DIAGNOSTIC — read-only. Remove after diagnosis.
+# ==================================================================
+import os as _dg_os
+import json as _dg_json
+from pathlib import Path as _dg_Path
+
+_DG_BASE = _dg_Path(__file__).resolve().parent
+_DG_CKPT = _DG_BASE / "checkpoints"
+_DG_DIM = 1536
+_DG_N_LAYERS = 24
+_DG_N_HEADS = 16
+_DG_N_KV_HEADS = 4
+_DG_HEAD_DIM = 96
+_DG_MLP_HIDDEN = 2560
+_DG_ENG_BUCKETS = 227865
+
+def _dg_rest_params():
+    d = _DG_DIM; r = 0
+    for _ in range(_DG_N_LAYERS):
+        r += d*2 + d*(_DG_N_HEADS*_DG_HEAD_DIM) + d*(_DG_N_KV_HEADS*_DG_HEAD_DIM)*2 + d*d + d*2
+        r += d*_DG_MLP_HIDDEN*2 + _DG_MLP_HIDDEN*d
+    return r + d*2
+
+_DG_REST = _dg_rest_params()
+_DG_ENG_PARAMS = _DG_ENG_BUCKETS * _DG_DIM
+
+def _dg_vocab_from_params(p):
+    v = (p - _DG_REST) / _DG_DIM
+    return int(v) if v == int(v) and v > 0 else None
+
+def _dg_log(msg): print(f"[VOCAB-DIAG] {msg}", flush=True)
+
+_dg_log("=" * 72)
+_dg_log(f"rest_params (non-vocab)     = {_DG_REST:,}")
+_dg_log(f"engram_params               = {_DG_ENG_PARAMS:,}")
+_dg_log("=" * 72)
+
+def _dg_check(path, is_engram=False):
+    if not path.exists():
+        _dg_log(f"MISSING: {path.name}"); return
+    b = path.stat().st_size
+    _dg_log(f"{path.name}: {b:,} bytes")
+    if is_engram:
+        if b == _DG_ENG_PARAMS * 4: _dg_log("  -> fp32 engram OK")
+        elif b == _DG_ENG_PARAMS * 2: _dg_log("  -> bf16 engram OK")
+        else: _dg_log(f"  -> UNEXPECTED")
+        return
+    for db, lbl in ((4, "fp32"), (2, "bf16")):
+        if b % db: continue
+        v = _dg_vocab_from_params(b // db)
+        if v is not None:
+            tag = "OK" if v == 151669 else "STALE — needs migration"
+            _dg_log(f"  -> {lbl}, inferred vocab = {v}  [{tag}]"); return
+    _dg_log("  -> cannot infer vocab from size")
+
+if _DG_CKPT.exists():
+    _dg_check(_DG_CKPT / "model_latest.bin")
+    _dg_check(_DG_CKPT / "engram_latest.bin", is_engram=True)
+_dg_log("=" * 72)
+# ==================================================================
+
+import os, sys, io, json, zlib, gzip, time, struct, secrets, threading, requests
+import math, random, hashlib, uuid, shutil, tempfile, gc, atexit, re
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Optional, Dict, List, Tuple
+
+import logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
+log = logging.getLogger(__name__)
+
+import numpy as np
+import torch
+try:
+    torch.set_num_threads(max(1, int(_CAP_N)))
+    torch.set_num_interop_threads(1)
+except Exception: pass
+from fastapi import FastAPI, Request, Response, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTMLResponse
+import anyio
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
+import ipaddress
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+
+try:
+    import psutil
+    _HAS_PSUTIL = True
+except ImportError:
+    _HAS_PSUTIL = False
+
+try:
+    from huggingface_hub import HfApi, login, hf_hub_download, CommitOperationAdd
+    from safetensors.torch import save_file
+    HF_AVAILABLE = True
+except ImportError:
+    HF_AVAILABLE = False
+    log.warning("⚠️ huggingface_hub not installed - HF uploads disabled")
+
+def read_exact(file_obj, num_bytes):
+    data = bytearray()
+    while len(data) < num_bytes:
+        chunk = file_obj.read(num_bytes - len(data))
+        if not chunk: break
+        data.extend(chunk)
+    return bytes(data)
+
+from krum_stream import (plan_round, stream_add_base_delta, stream_add_base_delta_pair,
+                          read_engram_tail, open_delta, streaming_pairwise_sq_l2,
+                          _parse_sparse as _parse_sparse_block)
+from anchor_step import (anchor_state as _anchor_state, resolve_every as _resolve_anchor_every,
+                         should_anchor as _should_anchor)
+from outer_step import nesterov_update as _outer_nesterov_update, resolve_momentum as _resolve_outer_momentum, \
+    streaming_scales as _outer_scales, buffer_bytes as _outer_buffer_bytes
+import pool_policy as POOL_POLICY
+from solo_check import (DEFAULT_FLOOR, accept_unmeasured, check_round_modules,
+                        check_round_paradigms, gate_state, select_by_objective,
+                        summarise, verdict_by_replay)
+from public_log import PUB   # public event log + loss history
+
+# ============ CONFIGURATION ============
+PORT = 5006
+BASE_DIR = Path(__file__).parent
+CHECKPOINT_DIR = BASE_DIR / "checkpoints"
+DATA_DIR = BASE_DIR / "data"
+LATEST_CHECKPOINT_FILE = CHECKPOINT_DIR / "model_latest.bin"
+ENGRAM_CHECKPOINT_FILE = CHECKPOINT_DIR / "engram_latest.bin"
+GLOBAL_STATE_FILE = CHECKPOINT_DIR / "global_state.json"
+DATASET_CACHE_FILE = DATA_DIR / "dataset_info.json"
+USERS_DB_FILE = BASE_DIR / "users.json"
+
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DELTA_TEMP_DIR = CHECKPOINT_DIR / "pending_deltas"
+DELTA_TEMP_DIR.mkdir(parents=True, exist_ok=True)
+UPLOAD_DIR = BASE_DIR / "pending_uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+WORK_TMP = BASE_DIR / "work_tmp"; WORK_TMP.mkdir(parents=True, exist_ok=True)
+tempfile.tempdir = str(WORK_TMP)   # NamedTemporaryFile(...) now lands here: swept at startup and by the cleanup loop
+
+# Durable orchestrator core (P1.1).  The package is optional so a deployment
+# that only copied server.py still boots; persistence is then a no-op.
+try:
+    from orchestrator import Orchestrator
+    from orchestrator.objects import LocalObjectStore
+    from orchestrator.nodes import NodeRegistry, local_node_record, node_id_for
+    from orchestrator.records import (build_round_record, digest_of, merkle_root,
+                                      record_hash, sign_record)
+    from orchestrator.adversarial import plausible_loss
+except Exception as _orch_import_err:  # pragma: no cover - exercised by legacy deployments
+    Orchestrator = None
+    _ORCH_IMPORT_ERROR = _orch_import_err
+    def plausible_loss(x):   # fallback when the orchestrator package is absent (the real one is imported above otherwise)
+        try: v = float(x); return math.isfinite(v) and 0.0 <= v <= 100.0
+        except (TypeError, ValueError): return False
+else:
+    _ORCH_IMPORT_ERROR = None
+    LocalObjectStore = LocalObjectStore
+ORCH = None
+OBJECT_STORE = None
+CONTROL_PLANE = {"requests": 0, "bytesIn": 0, "bytesOut": 0, "round": 1}
+ROUND_BYTES_START = {"requests": 0, "bytesIn": 0, "bytesOut": 0}
+NODE_ID = None
+ORCH_DB_PATH = Path(os.getenv("CROWDGPT_ORCHESTRATOR_DB", str(BASE_DIR / "orchestrator_state.sqlite3")))
+
+def _open_orchestrator():
+    global ORCH, OBJECT_STORE
+    if Orchestrator is None:
+        log.warning(f"⚠️ orchestrator package unavailable ({_ORCH_IMPORT_ERROR}); state is memory-only")
+        return None
+    try:
+        ORCH = Orchestrator.open(ORCH_DB_PATH,
+                                 publication_jsonl=BASE_DIR / "data" / "public_rounds.jsonl",
+                                 identity_path=BASE_DIR / "orchestrator_node_key.pem")
+        log.info(f"🗄️ Orchestrator state: {ORCH_DB_PATH} (SQLite WAL, schema {ORCH.store.schema_version()})")
+        if Orchestrator is not None and "LocalObjectStore" in globals():
+            obj_dir = Path(os.getenv("CROWDGPT_OBJECT_DIR", str(BASE_DIR / "data" / "objects")))
+            secret_path = BASE_DIR / "orchestrator_object_secret"
+            if secret_path.exists():
+                secret = secret_path.read_bytes()
+            else:
+                secret = secrets.token_bytes(32)
+                secret_path.write_bytes(secret)
+                try: os.chmod(secret_path, 0o600)
+                except OSError: pass
+            OBJECT_STORE = LocalObjectStore(
+                obj_dir, secret=secret,
+                url_base=os.getenv("CROWDGPT_OBJECT_URL_BASE", "/fl/object"))
+            log.info(f"📦 Object store: {obj_dir} (presigned PUT)")
+        try:
+            global NODE_ID
+            reg = NodeRegistry(ORCH.store)
+            rec = local_node_record(ORCH.identity,
+                endpoints=[os.getenv("CROWDGPT_PUBLIC_URL", "http://localhost:5006")],
+                roles=["leader", "witness", "validator"],
+                software_version="3.2", started_at=datetime.now(timezone.utc).isoformat())
+            reg.register(rec)
+            NODE_ID = rec["node_id"]
+            log.info(f"🪪 Node identity: {NODE_ID}")
+        except Exception as e:
+            log.warning(f"⚠️ node registration failed: {e}")
+        return ORCH
+    except Exception as e:
+        log.error(f"❌ Could not open orchestrator state {ORCH_DB_PATH}: {e}")
+        ORCH = None
+        return None
+_open_orchestrator()
+
+MAX_CHUNK_BYTES = 80 * 1024 * 1024
+MAX_DIRECT_BODY_BYTES = 90 * 1024 * 1024
+MAX_TOTAL_UPLOAD_BYTES = 3 * 1024 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
+MAX_CHUNKS = 512
+UPLOAD_TTL_SECONDS = int(os.getenv("CROWDGPT_UPLOAD_TTL_S", "1800"))   # inactivity TTL
+
+import socket
+hostname = socket.gethostname()
+try: local_ip = socket.gethostbyname(hostname)
+except Exception: local_ip = "unknown"
+print(f"🌐 Container hostname: {hostname}")
+print(f"🌐 Container local IP: {local_ip}")
+print(f"🌐 Listening on: 0.0.0.0:{PORT}")
+print("=" * 60)
+
+HF_TOKEN = os.getenv("HF_TOKEN", "")
+HF_REPO_ID = "Vxtzq/Crowd-v1.5"
+DATASET_REPO_ID = "Vxtzq/CrowdGPT"
+HF_UPLOAD_INTERVAL_HOURS = 2
+HF_ENABLED = HF_AVAILABLE and bool(HF_TOKEN)
+ADMIN_SECRET = ""
+os.environ.setdefault("CROWDGPT_TRUSTED_PROXIES", "127.0.0.1/32,::1/128")
+HF_WEIGHT_FILES = ["model_bf16.safetensors", "engram_bf16.safetensors"]
+
+# ============ MODEL ============
+MODEL_CONFIG = {
+    "vocabSize": 151669, "dim": 1536, "nLayers": 24, "nHeads": 16,
+    "nKvHeads": 4, "headDim": 96, "maxSeqLen": 2048, "mlpHidden": 2560,
+    "weightTying": True, "architecture": "SotaGPT",
+    "features": {"groupedQueryAttention": True, "rotaryPositionEmbedding": True,
+                 "swiGLU": True, "weightTying": True, "chunkedAttention": True},
+}
+LORA_CONFIG = {
+    "FULL_RANK": MODEL_CONFIG["dim"],
+    "RANK_TIERS": {"minimal": 32, "low": 64, "medium": 128, "high": 256,
+                   "ultra": 512, "extreme": 1024, "max": 2048, "full": MODEL_CONFIG["dim"]},
+    "DEFAULT_RANK": MODEL_CONFIG["dim"], "WEIGHT_BY_RANK": True, "LOG_EFFECTIVE_RANK": True,
+}
+DATASET_CONFIG = {
+    "repoId": DATASET_REPO_ID, "totalChunks": 5659, "subChunkMB": 10,
+    "tokensPerSample": MODEL_CONFIG["maxSeqLen"] + 1, "tokenBytes": 4,
+}
+
+def calculate_model_size(cfg: dict) -> int:
+    size = cfg["vocabSize"] * cfg["dim"]
+    for _ in range(cfg["nLayers"]):
+        d = cfg["dim"]
+        size += d * 2 + d * (cfg["nHeads"] * cfg["headDim"]) + d * (cfg["nKvHeads"] * cfg["headDim"]) * 2 + d * d + d * 2
+        mlp_hidden = cfg.get("mlpHidden", 4 * d)
+        size += d * mlp_hidden * 2 + mlp_hidden * d
+    size += cfg["dim"] * 2
+    if not cfg.get("weightTying", False): size += cfg["dim"] * cfg["vocabSize"]
+    return size
+
+MODEL_SIZE = calculate_model_size(MODEL_CONFIG)
+log.info(f"🧮 SotaGPT size: {MODEL_SIZE:,} params (~{MODEL_SIZE*4/1024/1024:.2f} MB FP32)")
+ENG_NUM_BUCKETS = 227865
+ENG_PARAMS = ENG_NUM_BUCKETS * MODEL_CONFIG["dim"]
+log.info(f"🧠 Engram size: {ENG_PARAMS:,} params (~{ENG_PARAMS*4/1024/1024:.2f} MB FP32)")
+
+# Fresh-run initialisation (PLAN.md §4): N(0,0.02) for every weight matrix, LayerNorm
+# weight 1 / bias 0.  "flat" keeps the pre-v2 behaviour of drawing N(0,0.02) for *all*
+# base parameters, LayerNorm included — that is what v1 actually ran with, and its
+# ln1.weight started at rms 0.02 instead of 1.  Kept selectable so the two runs stay
+# comparable; the documented init is the default.
+INIT_MODE = (os.getenv("CROWDGPT_INIT_MODE", "ln_identity") or "ln_identity").strip().lower()
+if INIT_MODE not in ("ln_identity", "flat"): INIT_MODE = "ln_identity"
+
+def flat_ln_slices(cfg: dict):
+    """(offset, numel, fill) of every LayerNorm entry in the flat base-weight buffer.
+
+    The order is the one clients see in `named_parameters()` (see sidecar
+    `packing/pack_flat.py::flat_layout`): wte, then per block ln1.w/ln1.b/q/k/v/o/
+    ln2.w/ln2.b/w1/w2/w3, then the final ln.w/ln.b.
+    """
+    d = cfg["dim"]; h = cfg.get("mlpHidden", 4 * d)
+    hd = cfg["headDim"]; nh = cfg["nHeads"]; nkv = cfg["nKvHeads"]
+    out = []
+    off = cfg["vocabSize"] * d
+    for _ in range(cfg["nLayers"]):
+        out.append((off, d, 1.0)); off += d          # ln1.weight
+        out.append((off, d, 0.0)); off += d          # ln1.bias
+        off += d * nh * hd + d * nkv * hd * 2 + d * d
+        out.append((off, d, 1.0)); off += d          # ln2.weight
+        out.append((off, d, 0.0)); off += d          # ln2.bias
+        off += d * h * 2 + h * d
+    out.append((off, d, 1.0)); off += d              # ln.weight
+    out.append((off, d, 0.0)); off += d              # ln.bias
+    assert off == calculate_model_size(cfg), (off, calculate_model_size(cfg))
+    return out
+def expected_init_norm(cfg: dict, mode: Optional[str] = None) -> float:
+    """‖W‖ a fresh run should report from its initialisation (G0)."""
+    mode = (mode or INIT_MODE)
+    slices = flat_ln_slices(cfg)
+    ones = sum(n for _o, n, f in slices if f == 1.0)
+    total = calculate_model_size(cfg)
+    if mode == "flat":
+        return math.sqrt(4e-4 * total)
+    return math.sqrt(4e-4 * (total - 2 * ones) + ones)
+
+
+_WN_CACHE = {"step": None, "t": 0.0, "v": 0.0}
+_WN_LOCK = threading.Lock()
+
+def _weight_norm_for_stats(ttl_s: float = 120.0) -> float:
+    """Cached ||global_weights|| for /api/stats.
+
+    Computing it walks all ~657M parameters in float64 (seconds of CPU, GIL-heavy) and it
+    raced with aggregation rewriting the tensor ("RuntimeError: unknown parameter type"
+    -> HTTP 500 on /api/stats). Stats are display-only, so: recompute at most every
+    `ttl_s` seconds, never while aggregating, never let an error escape, and serve the
+    last good value otherwise.
+    """
+    c = _WN_CACHE
+    now = time.time()
+    if global_weights is None: return 0.0
+    if c["step"] == global_step and now - c["t"] < ttl_s: return c["v"]
+    if round_state.get("is_aggregating", False): return c["v"]
+    if not _WN_LOCK.acquire(blocking=False): return c["v"]
+    try:
+        v = flat_norm(global_weights)
+        c.update(step=global_step, t=now, v=v)
+    except Exception as e:
+        log.warning(f"weightNorm unavailable ({e}); serving last value")
+        c["t"] = now - ttl_s + 15.0   # retry in ~15 s instead of on every request
+    finally:
+        _WN_LOCK.release()
+    return c["v"]
+
+def flat_norm(t, chunk: int = 10_000_000) -> float:
+    """‖·‖ of a flat buffer accumulated in float64.
+
+    ``Tensor.norm()`` accumulates the whole buffer in float32: at 657 M parameters it
+    under-reports by ~12 % (519.4 instead of the true 581.7), which is enough to fail the
+    G0 gate on a perfectly good initialisation. Chunked double accumulation matches
+    ``t.double().norm()`` to ~1e-9 without materialising a second full-size copy.
+    """
+    flat = t.reshape(-1)
+    total = float(flat.numel())
+    if total == 0:
+        return 0.0
+    sq = 0.0
+    for i in range(0, flat.numel(), chunk):
+        c = flat[i:i + chunk].to(torch.float64)
+        sq += float((c * c).sum())
+    return math.sqrt(sq)
+
+
+def build_init_weights(cfg: Optional[dict] = None, mode: Optional[str] = None):
+    """The exact buffer a fresh run starts from (seeded, so it is reproducible)."""
+    cfg = cfg or MODEL_CONFIG
+    mode = (mode or INIT_MODE)
+    total = calculate_model_size(cfg)
+    torch.manual_seed(42)
+    w = (torch.randn(total) * 0.02).float()
+    if mode == "ln_identity":
+        for off, n, fill in flat_ln_slices(cfg):
+            w[off:off + n] = fill
+    return w
+
+
+# ============ MEMORY GUARDS ============
+def _rss_mb() -> float:
+    """Resident set size in MB — the number an OOM actually measures."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass  # no /proc outside Linux (macOS dev machines); psutil covers it below
+    if _HAS_PSUTIL:
+        return psutil.Process().memory_info().rss / (1024.0 * 1024.0)
+    return 0.0
+
+
+def _trim_heap() -> float:
+    """Return freed arenas to the OS instead of keeping them in the heap.
+
+    A round boundary allocates and drops several full-model buffers: a delta read
+    is ~1.3 GB raw plus ~1.3 GB converted plus a 2.5 GB fp32 view, and a
+    checkpoint save is another 2.5 GB fp32. CPython frees them and glibc keeps the
+    arena, so VmRSS ratchets a few GB per round while the live heap stays flat —
+    which is how a 2.5 GB model walks into OOM after three rounds. malloc_trim(0)
+    releases the free tops back to the kernel. Returns the RSS afterwards, in MB.
+    """
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+    return _memory_report("trim")
+
+
+_RSS_MARK = 0.0
+
+
+def _active_upload_bytes() -> int:
+    """Buffered bytes of chunked uploads that have not been finalised.
+
+    A volunteer that abandons a 1.3 GB upload leaves its chunks in memory until
+    the sweeper collects them. If RSS climbs and this number climbs with it, the
+    retainer is a live object and trimming native arenas cannot help.
+    """
+    total = 0
+    for entry in list((globals().get("_active_uploads") or {}).values()):
+        try:
+            total += sum(len(b) for b in (entry.get("chunks") or []))
+        except Exception:
+            total += 0
+    return total
+
+
+def _memory_report(stage: str) -> float:
+    """One line per round boundary: RSS, its delta, and the two plausible retainers.
+
+    Without this, a growing server looks identical whether the memory is free
+    arenas (malloc_trim fixes it) or a live object (it does not), and the logs
+    say nothing either way, which is exactly what was reported.
+    """
+    global _RSS_MARK
+    rss = _rss_mb()
+    delta = rss - _RSS_MARK
+    _RSS_MARK = rss
+    uploads = globals().get("_active_uploads") or {}
+    log.info("📈 memory %s: RSS %.0f MB (delta %+.0f MB), uploads=%d buffered=%.0f MB, pools=%d",
+             stage, rss, delta, len(uploads),
+             _active_upload_bytes() / (1024.0 * 1024.0),
+             len(globals().get("pools") or {}))
+    return rss
+
+
+def _avail_mem_gb() -> float:
+    if _HAS_PSUTIL: return psutil.virtual_memory().available / (1024 ** 3)
+    try:
+        with open('/proc/meminfo') as f:
+            for line in f:
+                if line.startswith('MemAvailable:'): return int(line.split()[1]) / (1024 * 1024)
+    except Exception: pass
+    return 999.0
+
+def _mem_guard(min_gb: float, context: str) -> bool:
+    avail = _avail_mem_gb()
+    if avail < min_gb:
+        log.warning(f"⚠️ Memory guard: '{context}' needs ~{min_gb:.1f} GB, only {avail:.1f} GB free — SKIPPING")
+        return False
+    log.info(f"✅ Memory guard: '{context}' has {avail:.1f} GB free (need {min_gb:.1f} GB)")
+    return True
+
+# ============ QUANTIZATION ============
+def float32_to_bf16_array(a): return torch.from_numpy(a.astype(np.float32)).to(torch.bfloat16).view(torch.uint16).numpy()
+def float32_to_fp16_array(a): return np.clip(np.ascontiguousarray(a, dtype=np.float32), -65504.0, 65504.0).astype(np.float16).view(np.uint16)
+def float32_to_fp8_array(a): return torch.from_numpy(a.astype(np.float32)).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+def compress_weights_bf16(w): return float32_to_bf16_array(w).tobytes()
+def compress_weights_fp16(w): return float32_to_fp16_array(w).tobytes()
+def compress_weights_fp8(w): return float32_to_fp8_array(w).tobytes()
+
+def _bytes_per_param(fmt: str) -> int:
+    if fmt in ("bf16", "fp16"): return 2
+    if fmt == "fp8": return 1
+    if fmt == "fp32": return 4
+    raise HTTPException(status_code=400, detail=f"Unsupported weight format: {fmt}")
+
+def _decode_delta_chunk(buf: bytearray, fmt: str) -> torch.Tensor:
+    if fmt == "fp8": return torch.frombuffer(buf, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
+    if fmt == "fp16": return torch.frombuffer(buf, dtype=torch.uint16).view(torch.float16).to(torch.float32)
+    if fmt == "fp32": return torch.frombuffer(buf, dtype=torch.float32)
+    return torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).to(torch.float32)
+
+def _encode_float32_to_bf16_bytes(t: torch.Tensor) -> bytes: return t.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+
+# ============ DISK-BASED DELTA STORAGE ============
+def save_delta_to_disk(client_ip, delta, engram_indices, engram_values, metadata):
+    ts = int(time.time() * 1000)
+    safe_ip = client_ip.replace(".", "_").replace(":", "_")
+    fname = DELTA_TEMP_DIR / f"delta_{safe_ip}_{ts}.bin"
+    with open(fname, 'wb') as f:
+        meta_bytes = json.dumps(metadata).encode('utf-8')
+        f.write(struct.pack('<I', len(meta_bytes))); f.write(meta_bytes)
+        chunk_size = 10_000_000
+        for i in range(0, MODEL_SIZE, chunk_size):
+            chunk = delta[i:i + chunk_size].cpu().view(torch.uint16).numpy()
+            f.write(chunk.tobytes())
+        if engram_indices is not None and len(engram_indices) > 0:
+            f.write(struct.pack('<I', len(engram_indices)))
+            f.write(engram_indices.tobytes())
+            f.write(engram_values.cpu().view(torch.uint16).numpy().tobytes())
+        else:
+            f.write(struct.pack('<I', 0))
+    return str(fname)
+
+def load_delta_from_disk(filepath):
+    with open(filepath, 'rb') as f:
+        meta_len = struct.unpack('<I', f.read(4))[0]
+        metadata = json.loads(f.read(meta_len).decode('utf-8'))
+        delta = torch.zeros(MODEL_SIZE, dtype=torch.bfloat16)
+        chunk_size = 10_000_000
+        offset = 0; bytes_per_param = 2
+        while offset < MODEL_SIZE:
+            read_params = min(chunk_size, MODEL_SIZE - offset)
+            chunk_bytes = f.read(read_params * bytes_per_param)
+            if not chunk_bytes: break
+            buf = bytearray(chunk_bytes)
+            chunk_t = torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).clone()
+            delta[offset:offset + read_params] = chunk_t
+            offset += read_params
+        eng_count = struct.unpack('<I', f.read(4))[0]
+        if eng_count > 0:
+            idx_bytes = f.read(eng_count * 4)
+            val_bytes = f.read(eng_count * MODEL_CONFIG["dim"] * 2)
+            engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
+            val_buf = bytearray(val_bytes)
+            engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16).reshape(-1, MODEL_CONFIG["dim"]).clone()
+        else:
+            engram_indices = None; engram_values = None
+    return metadata, delta, engram_indices, engram_values
+
+def _client_ip_for(client_key: str) -> str:
+    """Best-effort source IP for a client key.
+    Falls back to the `ip:` prefix when client_hardware has been GC'd."""
+    if client_key.startswith("ip:"):
+        return client_key[3:]
+    hw = client_hardware.get(client_key)
+    return (hw.get("client_ip") if hw else "") or ""
+
+
+def _pool_contains_same_actor(pool: dict, client_key: str) -> bool:
+    """True if adding client_key to this pool would let one actor
+    (same user UUID, OR same source IP) occupy two or more slots.
+
+    One actor filling a pool defeats the mandatory cross-check: they
+    can submit N colluding or identical deltas and pass verification.
+    Applies to both logged-in clients (same UUID across devices) and
+    anonymous clients (same IP across 'identities')."""
+    my_uid = _user_id_from_key(client_key)
+    my_ip  = _client_ip_for(client_key)
+    for c in pool.get("clients", []):
+        if c == client_key:
+            continue
+        if my_uid and _user_id_from_key(c) == my_uid:
+            return True
+        if my_ip and _client_ip_for(c) == my_ip:
+            return True
+    return False
+
+# ============ GLOBAL STATE ============
+db = {"tasks": {}, "pendingSubmissions": {}, "shardMeta": {}}
+active_clients: Dict[str, float] = {}
+blacklisted_subnets: Dict[str, float] = {}
+byzantine_flag_counts: Dict[str, int] = {}
+client_hardware: Dict[str, dict] = {}
+banned_users: Dict[str, dict] = {}
+banned_client_keys: Dict[str, float] = {}
+
+global_weights: Optional[torch.Tensor] = None
+global_engram_weights: Optional[torch.Tensor] = None
+global_step = 0
+global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
+lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
+
+dataset_info = {
+    "repoId": DATASET_CONFIG["repoId"], "totalChunks": 0, "validChunkIndices": [],
+    "subChunkBytes": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
+    "initialized": False, "lastChecked": None,
+}
+data_position = {"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
+    "permutation": [], "permutationPos": 0, "consumed_through_pos": -1}
+current_data_shard = {"chunkIdx": 0, "assignedClients": [], "shardId": None,
+    "createdAt": None, "round": None, "consumed": False}
+dataset_stats = {"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None}
+
+round_state = {"current_round": 1, "round_start_time": time.time(), "round_duration_hours": 4.0,
+    "participating_clients": {}, "aggregations_this_round": 0,
+    "last_aggregation_time": 0, "pending_deltas": [], "is_aggregating": False, "force_end_at": None}
+
+# ============ DURABLE STATE ADAPTER (P1.1) ============
+# The HTTP layer keeps its fast in-memory view.  Every mutation that matters
+# after a restart is mirrored here; boot reconstructs the in-memory view from
+# SQLite instead of starting a fresh round with empty pools.
+def _orch():
+    return ORCH
+
+def _persist_round_state(state: str = "open"):
+    if ORCH is None: return
+    try:
+        with shard_lock:
+            ORCH.scheduling.save_round(
+                round_state["current_round"], state=state,
+                started_at=round_state["round_start_time"],
+                duration_hours=round_state["round_duration_hours"],
+                last_aggregation_at=round_state.get("last_aggregation_time", 0.0),
+                force_end_at=round_state.get("force_end_at"),
+                global_step=global_step,
+                participating=dict(round_state.get("participating_clients", {})),
+            )
+    except Exception as e:
+        log.warning(f"⚠️ round state persist failed: {e}")
+
+def _persist_pool_created(pool: dict):
+    if ORCH is None: return
+    try:
+        ORCH.scheduling.create_pool(pool["pool_id"], pool.get("round", round_state["current_round"]),
+                                    pool["clients"][0], hardware_sig=pool.get("hardware_sig", ()),
+                                    status=pool.get("status", "forming"),
+                                    created_at=pool.get("created_at"))
+        for i, c in enumerate(pool.get("clients", [])[1:], start=1):
+            ORCH.scheduling.join_pool(pool["pool_id"], c, i)
+        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
+    except Exception as e:
+        log.warning(f"⚠️ pool persist failed for {pool.get('pool_id')}: {e}")
+
+def _persist_pool_join(pool: dict, client_key: str):
+    if ORCH is None: return
+    try:
+        ORCH.scheduling.join_pool(pool["pool_id"], client_key, len(pool["clients"]) - 1)
+    except Exception as e:
+        log.warning(f"⚠️ pool join persist failed: {e}")
+
+def _persist_pool_activated(pool: dict):
+    if ORCH is None: return
+    try:
+        ORCH.scheduling.activate_pool(
+            pool["pool_id"], chunk_idx=pool.get("chunk_idx"), task_id=pool.get("task_id"),
+            target_seed=pool.get("target_seed"), target_autocast=pool.get("target_autocast"),
+            target_optimizer=pool.get("target_optimizer"), target_steps=pool.get("target_steps"))
+        if pool.get("power"): ORCH.scheduling.set_pool_status(pool["pool_id"], pool["status"], power=True)
+    except Exception as e:
+        log.warning(f"⚠️ pool activation persist failed: {e}")
+
+def _persist_pool_status(pool: dict, status: Optional[str] = None):
+    if ORCH is None: return
+    try:
+        ORCH.scheduling.set_pool_status(pool["pool_id"], status or pool["status"], power=bool(pool.get("power")))
+    except Exception as e:
+        log.warning(f"⚠️ pool status persist failed: {e}")
+
+def _persist_pool_removed(pool_id: str):
+    if ORCH is None: return
+    try: ORCH.scheduling.remove_pool(pool_id)
+    except Exception as e: log.warning(f"⚠️ pool removal persist failed: {e}")
+
+def _persist_ticket(client_key: str, task_id: str, pool: Optional[dict] = None):
+    if ORCH is None: return None
+    try:
+        ticket = ORCH.admission.issue(client_key, task_id, round_state["current_round"],
+                                     pool_id=(pool or {}).get("pool_id"),
+                                     step_budget=(pool or {}).get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
+                                     token_budget=HARDEN["MAX_TOKENS_PER_STEP"] * max(1, (pool or {}).get("target_steps", 1)),
+                                     ttl_s=MATCHMAKING["POOL_TIMEOUT_S"],
+                                     base_weights=f"step:{global_step}")
+        t = task_tickets.get(client_key)
+        if t is not None and t.get("taskId") == task_id:
+            t["expiresAt"] = ticket.expires_at
+            t["ticketId"] = ticket.ticket_id
+            t["signature"] = ticket.signature
+            t["publicKey"] = ticket.public_key
+        return ticket
+    except Exception as e:
+        log.warning(f"⚠️ ticket persist failed: {e}")
+        return None
+
+def _ticket_info(client_key: str, task_id: str) -> Optional[dict]:
+    if ORCH is None: return None
+    try:
+        t = ORCH.admission.get(client_key)
+        if not t or t.task_id != task_id: return None
+        return {"schema": "ng-ticket-1", "ticketId": t.ticket_id, "nonce": t.nonce,
+                "round": t.round, "taskId": t.task_id, "poolId": t.pool_id,
+                "stepBudget": t.step_budget, "tokenBudget": t.token_budget,
+                "createdAt": t.created_at, "expiresAt": t.expires_at,
+                "baseWeights": t.base_weights,
+                "signature": t.signature, "publicKey": t.public_key}
+    except Exception as e:
+        log.warning(f"⚠️ ticket lookup failed: {e}")
+        return None
+
+def _ticket_rejection(client_key: str, task_id: Optional[str] = None,
+                      ticket_id: Optional[str] = None) -> Optional[str]:
+    """Return a machine-readable reason when the ticket cannot be used."""
+    if ORCH is None:
+        t = task_tickets.get(client_key)
+        if t is None: return None if not HARDEN["REQUIRE_TASK_TICKET"] else "ticket_missing"
+        if task_id and t.get("taskId") != task_id: return "ticket_task_mismatch"
+        exp = t.get("expiresAt")
+        if exp is not None and exp < time.time(): return "ticket_expired"
+        return None
+    try:
+        t = ORCH.admission.get(client_key)
+        if t is None: return "ticket_missing" if HARDEN["REQUIRE_TASK_TICKET"] else None
+        if ticket_id and t.ticket_id != ticket_id: return "ticket_mismatch"
+        if task_id and t.task_id != task_id: return "ticket_task_mismatch"
+        if t.base_weights and t.base_weights != f"step:{global_step}": return "base_weights_changed"
+        if t.expires_at < time.time(): return "ticket_expired"
+        if t.consumed: return "ticket_consumed"
+        return None
+    except Exception as e:
+        log.warning(f"⚠️ ticket validation failed: {e}")
+        return "ticket_unavailable"
+
+def _capture_client_key(client_key: str, request: Request) -> None:
+    pub = (request.headers.get("X-Client-Pubkey") or "").lower().strip()
+    if ORCH is None or len(pub) != 64 or any(c not in "0123456789abcdef" for c in pub):
+        return
+    try: ORCH.receipts.register_key(client_key, pub)
+    except Exception as e: log.warning(f"⚠️ client key persist failed: {e}")
+
+def _check_receipt(client_key: str, init_meta: Optional[dict]) -> Optional[str]:
+    receipt = (init_meta or {}).get("receipt")
+    if not receipt: return None
+    if ORCH is None: return "receipt_unavailable"
+    sig = (init_meta or {}).get("receiptSig") or ""
+    pub = (init_meta or {}).get("clientPubkey") or ""
+    if not sig or len(pub) != 64: return "receipt_signature_missing"
+    ok, reason = ORCH.receipts.verify_and_record(client_key, receipt, sig, pub)
+    if not ok: return reason
+    ticket = ORCH.admission.get(client_key)
+    if ticket is None: return "receipt_ticket_missing"
+    if receipt.get("ticket_id") != ticket.ticket_id: return "receipt_ticket_mismatch"
+    if int(receipt.get("round", -1)) != round_state["current_round"]: return "receipt_round_mismatch"
+    expected_base = hashlib.sha256(f"step:{global_step}".encode()).hexdigest()
+    if receipt.get("base_weights") != expected_base: return "receipt_base_mismatch"
+    fr = receipt.get("fingerprint_root")
+    if fr is not None and (not isinstance(fr, str) or len(fr) != 64):
+        return "receipt_fingerprint_invalid"
+    return None
+
+def _persist_ticket_consumed(client_key: str, task_id: Optional[str]):
+    if ORCH is None: return
+    try: ORCH.admission.consume(client_key, task_id)
+    except Exception as e: log.warning(f"⚠️ ticket consume persist failed: {e}")
+
+def _persist_submission(pool: dict, client_key: str, delta_path: str, meta: dict,
+                        user_uuid: Optional[str] = None):
+    if ORCH is None: return
+    try:
+        content = meta.get("checksum")
+        if content:
+            key = hashlib.sha256(f"{meta.get('ticketId') or 'no-ticket'}:{content}".encode()).hexdigest()
+        else:
+            key = hashlib.sha256(f"path:{pool['pool_id']}:{client_key}:{delta_path}".encode()).hexdigest()
+        ticket = ORCH.admission.get(client_key)
+        loss = meta.get("loss")
+        ORCH.submission.record_submission(
+            client_key=client_key, round_no=round_state["current_round"],
+            content_sha256=key, ticket_id=(ticket.ticket_id if ticket else None),
+            pool_id=pool["pool_id"], delta_path=delta_path,
+            tokens=int(meta.get("tokensProcessed", 0) or 0),
+            steps=int(meta.get("localSteps", 0) or 0),
+            loss_reported=None if loss is None else f"{float(loss):.6f}",
+            user_uuid=user_uuid,
+        )
+    except Exception as e:
+        log.warning(f"⚠️ submission persist failed: {e}")
+
+def _restore_orchestrator_state() -> bool:
+    """Rebuild pools, members, tickets, tasks, and the open round from SQLite."""
+    if ORCH is None: return False
+    try:
+        rnd = ORCH.scheduling.load_round()
+        if rnd is None:
+            return False
+        # Rounds that end without an update advance the round number but not the
+        # step, so compare the step the round was opened at, not round == step + 1.
+        if rnd.state != "open" or rnd.global_step != global_step:
+            log.info(f"🗄️ Not restoring round {rnd.round} (state={rnd.state}, globalStep={global_step})")
+            return False
+        pools_view = ORCH.scheduling.load_pools(round_no=rnd.round,
+                                                statuses=("forming", "training"))
+        tickets = ORCH.admission.load_all(rnd.round)
+        submissions = ORCH.submission.load_submissions(round_no=rnd.round)
+        by_pool = {}
+        for sub in submissions:
+            if sub.pool_id and sub.delta_path and os.path.exists(sub.delta_path):
+                by_pool.setdefault(sub.pool_id, {})[sub.client_key] = sub.delta_path
+        with pool_lock:
+            pools.clear(); client_pool_map.clear(); ready_pools.clear()
+            for pv in pools_view:
+                p = {
+                    "pool_id": pv.pool_id, "clients": list(pv.clients),
+                    "hardware_sig": tuple(pv.hardware_sig), "status": pv.status,
+                    "created_at": pv.created_at, "last_activity": pv.last_activity,
+                    "chunk_idx": pv.chunk_idx, "task_id": pv.task_id,
+                    "target_seed": pv.target_seed, "target_autocast": pv.target_autocast,
+                    "target_optimizer": pv.target_optimizer, "target_steps": pv.target_steps,
+                    "round": pv.round, "deltas": dict(by_pool.get(pv.pool_id, {})),
+                    "power": pv.power,
+                }
+                if pv.activated_at: p["activated_at"] = pv.activated_at
+                pools[pv.pool_id] = p
+                for c in pv.clients: client_pool_map[c] = pv.pool_id
+                if pv.task_id:
+                    db["tasks"][pv.task_id] = {
+                        "poolId": pv.pool_id, "shardId": pv.pool_id,
+                        "chunkIdx": pv.chunk_idx, "round": pv.round,
+                        "createdAt": int(pv.created_at * 1000), "poolClients": list(pv.clients),
+                        "targetSeed": pv.target_seed,
+                        "targetLocalSteps": pv.target_steps or CROSS_CHECK["TARGET_LOCAL_STEPS"],
+                        "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
+                        "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
+                        "targetAutocast": pv.target_autocast or CROSS_CHECK["TARGET_AUTOCAST"],
+                        "targetOptimizer": pv.target_optimizer or CROSS_CHECK["TARGET_OPTIMIZER"],
+                    }
+        with shard_lock:
+            task_tickets.clear()
+            for client_key, t in tickets.items():
+                if t.round == rnd.round and not t.consumed and t.expires_at > time.time():
+                    task_tickets[client_key] = {"taskId": t.task_id, "createdAt": t.created_at,
+                                                "round": t.round}
+            round_state["current_round"] = rnd.round
+            round_state["round_start_time"] = rnd.started_at
+            round_state["round_duration_hours"] = rnd.duration_hours
+            round_state["last_aggregation_time"] = rnd.last_aggregation_at
+            round_state["force_end_at"] = rnd.force_end_at
+            round_state["participating_clients"] = dict(rnd.participating)
+            round_state["is_aggregating"] = False
+        log.info(f"🗄️ Restored round {rnd.round}: {len(pools_view)} pool(s), "
+                 f"{len(task_tickets)} live ticket(s), {len(submissions)} submission record(s)")
+        return True
+    except Exception as e:
+        log.error(f"❌ Orchestrator restore failed: {e}")
+        import traceback; traceback.print_exc()
+        return False
+
+FL_CONFIG = {
+    "CONSENSUS_REQUIRED": 1, "CHECKPOINT_INTERVAL": 1,
+    "MAX_CHECKPOINTS": int(os.getenv("CROWDGPT_MAX_CHECKPOINTS", "1")),
+    "DELTA_NORM_BASE": 500.0, "DELTA_NORM_ABSOLUTE_MAX": 5000.0,
+    "SERVER_LR": 1.0, "WEIGHT_DECAY": 0.00,
+    "MAX_WEIGHT_NORM": 10000000000.0,
+    # A3: per-delta clip is a tripwire, not a routine nonlinearity (~10x the norm a normal
+    # round produces).  When it fires it is logged; tune it from the sweep's measured ‖Δ‖.
+    "MAX_DELTA_APPLY_NORM": 12000.0,
+    "LR_DECAY_STEPS": 50_000, "MIN_LR_MULT": 0.05,
+    "IP_TIMEOUT_S": 900, "SHARD_TIMEOUT_S": 1800, "CLEANUP_INTERVAL_S": 60,
+    "SHUFFLE_CHUNKS": True,
+}
+ROUND_CONFIG = {
+    "MAX_ROUND_HOURS": 4.0, "TARGET_SUBMISSION_HOURS": 1.0,
+    "MIN_CLIENTS_TO_AGGREGATE": 1, "CLIENT_TIMEOUT_HOURS": 2.5,
+    "AGGREGATION_COOLDOWN_SEC": 120, "ULTIMATUM_THRESHOLD": 0.90, "ULTIMATUM_TIMEOUT_MIN": 30,
+}
+
+# ============ HARDENING ============
+def _env_int(name, default):
+    try: return int(os.getenv(name, str(default)))
+    except Exception: return default
+def _env_float(name, default):
+    try: return float(os.getenv(name, str(default)))
+    except Exception: return default
+# FL_CONFIG is built before _env_float exists; apply the env override here.
+FL_CONFIG["MAX_DELTA_APPLY_NORM"] = _env_float("CROWDGPT_MAX_DELTA_APPLY_NORM",
+                                               FL_CONFIG["MAX_DELTA_APPLY_NORM"])
+def _parse_cidrs(raw):
+    nets = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part: continue
+        try: nets.append(ipaddress.ip_network(part, strict=False))
+        except Exception: pass
+    return nets
+
+HARDEN = {
+    "MIN_TRAIN_TIME_S": _env_int("CROWDGPT_MIN_TRAIN_TIME_S", 900),
+    "MIN_SUBMIT_INTERVAL_S": _env_int("CROWDGPT_MIN_SUBMIT_INTERVAL_S", 0),
+    "TRUSTED_PROXY_NETS": _parse_cidrs(os.getenv("CROWDGPT_TRUSTED_PROXIES", "")),
+    "MAX_SUBMISSIONS_PER_CLIENT_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_CLIENT_ROUND", 0),
+    "MAX_SUBMISSIONS_PER_SUBNET_ROUND": _env_int("CROWDGPT_MAX_SUBMISSIONS_PER_SUBNET_ROUND", 500),
+    "MAX_LOCAL_STEPS": _env_int("CROWDGPT_MAX_LOCAL_STEPS", 200_000),
+    "MAX_TOKENS_PER_STEP": _env_int("CROWDGPT_MAX_TOKENS_PER_STEP", int(128 * DATASET_CONFIG["tokensPerSample"] * 1.25)),
+    "MAX_TOKENS_PER_SEC": _env_float("CROWDGPT_MAX_TOKENS_PER_SEC", 1_000_000.0),
+    "REQUIRE_TASK_TICKET": os.getenv("CROWDGPT_REQUIRE_TASK_TICKET", "0") == "1",
+    "ENGRAM_ROW_NORM_MAX": _env_float("CROWDGPT_ENGRAM_ROW_NORM_MAX", 8.0),
+    "ENGRAM_FULL_TRUST_WEIGHT": _env_float("CROWDGPT_ENGRAM_FULL_TRUST_WEIGHT", 0.2),
+    "KRUM_F": _env_int("CROWDGPT_KRUM_F", 1),
+    "KRUM_RAM_BYTES": _env_int("CROWDGPT_KRUM_RAM_BYTES", 512 * 1024 * 1024),
+    "TOKEN_CAP_FACTOR": _env_float("CROWDGPT_TOKEN_CAP_FACTOR", 3.0),
+    "DUP_REL_DIST": _env_float("CROWDGPT_DUP_REL_DIST", 0.02),
+    "MIN_FREE_DISK_TASK_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_TASK_BYTES", 10 * 1024**3),
+    "MIN_FREE_DISK_UPLOAD_BYTES": _env_int("CROWDGPT_MIN_FREE_DISK_UPLOAD_BYTES", 4 * 1024**3),
+    "MAX_OPEN_UPLOADS": _env_int("CROWDGPT_MAX_OPEN_UPLOADS", 0),   # 0 = no cap, everyone can upload
+    "MAX_CONCURRENT_UPLOADS": _env_int("CROWDGPT_MAX_CONCURRENT_UPLOADS", 2),
+    "UPLOAD_SLOT_WAIT_S": _env_int("CROWDGPT_UPLOAD_SLOT_WAIT_S", 800),
+    "MAX_PENDING_DELTAS": _env_int("CROWDGPT_MAX_PENDING_DELTAS", 0),
+    "LOSS_CHECK_MODE": os.getenv("CROWDGPT_LOSS_CHECK_MODE", "off").strip().lower(),
+    "LOSS_CHECK_URL": os.getenv("CROWDGPT_LOSS_CHECK_URL", "").strip(),
+    "LOSS_CHECK_TOKEN": os.getenv("CROWDGPT_LOSS_CHECK_TOKEN", "").strip(),
+    "LOSS_TOLERANCE": _env_float("CROWDGPT_LOSS_TOLERANCE", 0.0),
+    "LOSS_FAIL_OPEN": os.getenv("CROWDGPT_LOSS_FAIL_OPEN", "1") == "1",
+    "LOSS_TIMEOUT_S": _env_int("CROWDGPT_LOSS_TIMEOUT_S", 1800),
+    "PUBLIC_URL": os.getenv("CROWDGPT_PUBLIC_URL", "https://server.crowdgpt.net").rstrip("/"),
+}
+if HARDEN["LOSS_CHECK_MODE"] not in ("off", "log", "enforce"): HARDEN["LOSS_CHECK_MODE"] = "off"
+ADMIN_SECRET = os.getenv("CROWDGPT_ADMIN_SECRET") or ADMIN_SECRET
+
+def _admin_ok(secret: str) -> bool:
+    return bool(secret) and secrets.compare_digest(str(secret).encode(), str(ADMIN_SECRET).encode())
+
+def _admin_secret(request: Optional[Request], secret: str = "") -> str:
+    """Admin secret from a header, falling back to the deprecated `?secret=` parameter.
+
+    A secret in a query string is copied into every proxy access log, the admin's
+    browser history and any `Referer` a page emits, and it survives in shell
+    history. The header is the supported form:
+
+        X-Admin-Secret: <secret>
+        Authorization: Bearer <secret>
+
+    The query parameter keeps working so existing scripts and bookmarks do not
+    break. A header always wins when both are present.
+    """
+    if request is not None:
+        for name in ("x-admin-secret", "X-Admin-Secret"):
+            try: value = str(request.headers.get(name) or "").strip()
+            except Exception: value = ""
+            if value: return value
+        try: auth = str(request.headers.get("authorization") or request.headers.get("Authorization") or "").strip()
+        except Exception: auth = ""
+        if auth[:7].lower() == "bearer ":
+            token = auth[7:].strip()
+            if token: return token
+    return secret
+
+# ============ CROSS-CHECK CONFIG ============
+CROSS_CHECK = {
+    "ENABLED": os.getenv("CROWDGPT_CROSS_CHECK_ENABLED", "1") == "1",
+    "COHORT_SIZE": _env_int("CROWDGPT_COHORT_SIZE", 3),
+    "MAX_OVERFLOW": _env_int("CROWDGPT_COHORT_MAX_OVERFLOW", 1),
+    "TARGET_BATCH_SIZE": _env_int("CROWDGPT_TARGET_BATCH_SIZE", 2),
+    "TARGET_ACCUM_STEPS": _env_int("CROWDGPT_TARGET_ACCUM_STEPS", 32),
+    "TARGET_LOCAL_STEPS": _env_int("CROWDGPT_TARGET_LOCAL_STEPS", 500),
+    "TARGET_AUTOCAST": os.getenv("CROWDGPT_TARGET_AUTOCAST", "any").strip().lower(),
+    "TARGET_OPTIMIZER": os.getenv("CROWDGPT_TARGET_OPTIMIZER", "any").strip().lower(),
+    # v2.0: threshold raised to 5.0 — cross-arch tolerated, same backend/prec/optim
+    "DISTANCE_THRESHOLD_RATIO": _env_float("CROWDGPT_CROSS_CHECK_THRESHOLD", 5.0),
+    "BAN_THRESHOLD": _env_int("CROWDGPT_BYZANTINE_BAN_THRESHOLD", 3),
+}
+if CROSS_CHECK["COHORT_SIZE"] < 2: CROSS_CHECK["COHORT_SIZE"] = 3
+
+# bf16 in cross-checked pools. bf16 matmuls differ between GPU models/kernels, and over a few hundred
+# steps the tiny differences grow, so honest members get flagged as divergent.
+#   "off"    every cross-checked pool trains in fp32 (clients with bf16 are told to disable autocast)
+#   "arch"   (default) bf16 only between members of the SAME GPU generation (same arch class AND same compute
+#            capability, e.g. Ada with Ada); anything else -> fp32
+#   "strict" like "arch" but also the same card model (4090 with 4090 only)
+#   "on"     previous behaviour (bf16 pools may mix generations)
+# Power-solo pools are not cross-checked, so they keep the client's native precision in every mode.
+POOL_BF16 = False #os.getenv("CROWDGPT_POOL_BF16", "arch").strip().lower()
+if POOL_BF16 not in ("off", "arch", "strict", "on"): POOL_BF16 = "arch"
+if CROSS_CHECK["MAX_OVERFLOW"] < 0: CROSS_CHECK["MAX_OVERFLOW"] = 0
+if CROSS_CHECK["MAX_OVERFLOW"] > 2: CROSS_CHECK["MAX_OVERFLOW"] = 2
+if CROSS_CHECK["TARGET_BATCH_SIZE"] < 0: CROSS_CHECK["TARGET_BATCH_SIZE"] = 0
+if CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] < 1.01: CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"] = 1.01
+if CROSS_CHECK["TARGET_AUTOCAST"] not in ("bf16", "fp32", "any"): CROSS_CHECK["TARGET_AUTOCAST"] = "bf16"
+if CROSS_CHECK["TARGET_OPTIMIZER"] not in ("adamw_fp32", "adamw8bit", "any"):
+    CROSS_CHECK["TARGET_OPTIMIZER"] = "any"
+
+# ============ MATCHMAKING CONFIG ============
+MATCHMAKING = {
+    # Two peers is the default cohort: a round finishes twice as fast as a trio on
+    # a small pool, and the objective gate still has a second opinion to compare.
+    # A peer that has been waiting past STARVED_ADMIT_S may take one extra seat
+    # ("rescue seat") so a straggler joins a pair instead of waiting forever.
+    "POOL_SIZE":         _env_int("CROWDGPT_POOL_SIZE", 2),
+    "POOL_OVERFLOW_MAX": _env_int("CROWDGPT_POOL_OVERFLOW_MAX", 1),
+    "STARVED_ADMIT_S":   _env_int("CROWDGPT_STARVED_ADMIT_S", 600),
+    "POOL_TIMEOUT_S":    _env_int("CROWDGPT_POOL_TIMEOUT_S", 4 * 60 * 60),
+    "FORMING_TIMEOUT_S": _env_int("CROWDGPT_FORMING_TIMEOUT_S", 30 * 60),
+    "HW_BS_TOLERANCE":   _env_float("CROWDGPT_HW_BS_TOLERANCE", 1.0),
+    # v2.2: solo BF16 pools dissolve after BF16_SOLO_DISSOLVE_S.
+    "BF16_SOLO_DISSOLVE_S": _env_int("CROWDGPT_BF16_SOLO_DISSOLVE_S", 30 * 60),
+    # v2.2: solo FP32 pools dissolve after FP32_SOLO_DISSOLVE_S.
+    # Default = 60 min so bf16 clients in solo bf16 pools (dissolving at 30 min)
+    # have time to free up and join a still-forming fp32 pool before it dissolves.
+    # Prevents the pathological loop where 1 fp32 + 1 bf16 client both dissolve
+    # at the same time, both retry, both create solo pools, repeat forever.
+    "FP32_SOLO_DISSOLVE_S": _env_int("CROWDGPT_FP32_SOLO_DISSOLVE_S", 60 * 60),
+}
+if MATCHMAKING["POOL_SIZE"] < 2: MATCHMAKING["POOL_SIZE"] = 2
+if MATCHMAKING["BF16_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["BF16_SOLO_DISSOLVE_S"] = 60
+if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] < 60: MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = 60
+# Sanity: fp32 solo must outlast bf16 solo, otherwise the mixed-client
+# infinite-loop case comes back. If someone configured them backwards,
+# bump FP32 to BF16 + FORMING_TIMEOUT_S.
+if MATCHMAKING["FP32_SOLO_DISSOLVE_S"] <= MATCHMAKING["BF16_SOLO_DISSOLVE_S"]:
+    MATCHMAKING["FP32_SOLO_DISSOLVE_S"] = (
+        MATCHMAKING["BF16_SOLO_DISSOLVE_S"] + MATCHMAKING["FORMING_TIMEOUT_S"]
+    )
+MATCHMAKING["POOL_OVERFLOW_MAX"] = POOL_POLICY.resolve_overflow_max(MATCHMAKING["POOL_OVERFLOW_MAX"])
+MATCHMAKING["STARVED_ADMIT_S"] = POOL_POLICY.resolve_starved_s(MATCHMAKING["STARVED_ADMIT_S"])
+
+# Peers currently waiting for a task, with the moment they started waiting. The
+# server stamps this itself: a client cannot claim to have been starved, so the
+# rescue seat cannot be requested by asking nicely.
+_WAITERS: dict = {}
+
+
+def _mark_waiting(client_key: str, hw_sig) -> None:
+    _WAITERS.setdefault(client_key, {"since": time.time(), "hw": hw_sig})
+
+
+def _clear_waiting(client_key: str) -> None:
+    _WAITERS.pop(client_key, None)
+
+
+def _waited_s(client_key: str) -> float:
+    entry = _WAITERS.get(client_key)
+    if entry is None:
+        return 0.0
+    return max(0.0, time.time() - float(entry.get("since", time.time())))
+
+
+def _starved_peer_waiting(pool) -> bool:
+    """Is a compatible, distinct peer waiting past the admit threshold?
+
+    Drives the activation target: a pool that reaches its nominal size holds for
+    one more seat only while somebody is actually starved and could take it.
+    """
+    starved = float(MATCHMAKING["STARVED_ADMIT_S"])
+    for key, entry in list(_WAITERS.items()):
+        if key in pool["clients"]:
+            continue
+        if time.time() - float(entry.get("since", time.time())) < starved:
+            continue
+        if time.time() - active_clients.get(key, 0) > FL_CONFIG["IP_TIMEOUT_S"]:
+            continue  # stopped polling; its entry is pruned by the cleanup loop
+        hw = entry.get("hw")
+        if hw is None or not _pools_compatible(hw, pool["hardware_sig"]):
+            continue
+        if _pool_contains_same_actor(pool, key):
+            continue
+        return True
+    return False
+
+
+def _cohort_seed(shard_id: str) -> int:
+    return int(hashlib.sha256(f"crowdgpt_cohort:{shard_id}".encode()).hexdigest()[:8], 16) % (2**31)
+
+task_tickets: Dict[str, dict] = {}
+submit_counts_client: Dict[tuple, int] = {}
+submit_counts_subnet: Dict[tuple, int] = {}
+client_last_submit: Dict[str, float] = {}
+upload_slots = threading.BoundedSemaphore(max(1, HARDEN["MAX_CONCURRENT_UPLOADS"]))
+_commit_lock = threading.Lock()
+shard_lock = threading.RLock()
+_cross_check_lock = threading.Lock()
+
+pools: Dict[str, dict] = {}
+client_pool_map: Dict[str, str] = {}
+ready_pools: List[dict] = []
+pool_lock = threading.RLock()
+
+# ============ AUTH ============
+users_db = {"users": {}, "tokens": {}}
+users_lock = threading.Lock()
+PUB.resolver = lambda uid: (users_db["users"].get(uid) or {}).get("username")
+stats_lock = threading.Lock()
+
+# ── Per-IP auth rate limiting (registration + login) ──
+_register_attempts: Dict[str, list] = {}
+_login_attempts: Dict[str, list] = {}
+_auth_rate_lock = threading.Lock()
+
+def _rate_limit_auth(ip: str, bucket: dict, max_per_window: int, window_s: int) -> bool:
+    """Sliding-window per-IP limiter. Returns True if the request is allowed."""
+    now = time.time()
+    with _auth_rate_lock:
+        arr = [t for t in bucket.get(ip, []) if now - t < window_s]
+        if len(arr) >= max_per_window:
+            bucket[ip] = arr
+            return False
+        arr.append(now)
+        bucket[ip] = arr
+        return True
+
+BAD_WORDS = ["fuck", "shit", "ass", "bitch", "dick", "cock", "pussy", "cunt", "bastard", "damn", "piss", "crap", "twat",
+    "nigger", "nigga", "faggot", "fag", "retard", "tranny", "whore", "slut", "rape", "pedo", "nazi", "hitler",
+    "porn", "xxx", "hentai", "admin", "administrator", "root", "system", "moderator", "mod", "staff", "official"]
+
+def load_users_db():
+    """Raises on an unreadable users.json: starting with an empty DB would overwrite every account on the next save."""
+    global users_db
+    if USERS_DB_FILE.exists():
+        with open(USERS_DB_FILE, 'r', encoding='utf-8') as f: users_db = json.load(f)
+        log.info(f"👥 Loaded {len(users_db['users'])} users from disk")
+
+DAILY_KEEP_DAYS = 35
+
+def _utc_day(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc).strftime("%Y-%m-%d")
+
+def _credit_daily(stats: dict, tokens: int, steps: int):
+    """Per-user per-UTC-day counters kept in users.json (stats["daily"]); call with users_lock held."""
+    d = stats.setdefault("daily", {})
+    row = d.setdefault(_utc_day(), {"tokens": 0, "steps": 0, "submissions": 0})
+    row["tokens"] = row.get("tokens", 0) + int(tokens); row["steps"] = row.get("steps", 0) + int(steps)
+    row["submissions"] = row.get("submissions", 0) + 1
+    if len(d) > DAILY_KEEP_DAYS:
+        for k in sorted(d)[:len(d) - DAILY_KEEP_DAYS]: d.pop(k, None)
+
+def _write_json_atomic(path: Path, obj) -> None:
+    """Write to a temp file, fsync, then rename, so a crash mid-write never leaves a truncated file."""
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, indent=2); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+def save_users_db():
+    try: _write_json_atomic(USERS_DB_FILE, users_db)
+    except Exception as e: log.error(f"❌ save_users_db: {e}")
+
+def hash_password(password: str, salt: str) -> str:
+    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt.encode('utf-8'), 100000).hex()
+def generate_token() -> str: return secrets.token_urlsafe(32)
+def contains_bad_word(text: str) -> bool:
+    if not text: return False
+    lower = text.lower()
+    normalized = lower.translate(str.maketrans("013@$", "oieas"))
+    for word in BAD_WORDS:
+        if word in lower or word in normalized: return True
+    return any(c in text for c in ['\n', '\r', '\t'])
+
+def _is_user_banned(user_uuid: str) -> bool:
+    b = banned_users.get(user_uuid)
+    if not b: return False
+    exp = b.get("until", 0)
+    if exp and time.time() > exp:
+        banned_users.pop(user_uuid, None); return False
+    return True
+def _is_client_banned(client_key: str) -> bool:
+    if client_key not in banned_client_keys: return False
+    exp = banned_client_keys[client_key]
+    if exp and time.time() > exp:
+        banned_client_keys.pop(client_key, None); return False
+    return True
+
+def get_current_user(request: Request) -> Optional[dict]:
+    auth_header = request.headers.get("authorization")
+    if not auth_header or not auth_header.startswith("Bearer "): return None
+    token = auth_header[7:].strip()
+    with users_lock:
+        user_uuid = users_db["tokens"].get(token)
+        if not user_uuid: return None
+        if _is_user_banned(user_uuid): return None
+        return users_db["users"].get(user_uuid)
+
+def compute_trust_score(stats: dict) -> float:
+    contributions = stats.get("contributions", 0)
+    flags = stats.get("byzantine_flags", 0)
+    base = min(1.0, 0.5 + (contributions / 200.0))
+    penalty = min(0.5, flags * 0.1)
+    return round(max(0.0, base - penalty), 2)
+
+def compute_global_rank(user_uuid: str) -> int:
+    with users_lock:
+        sorted_users = sorted(users_db["users"].values(), key=lambda u: u["stats"].get("totalTokens", 0), reverse=True)
+        for i, u in enumerate(sorted_users):
+            if u["uuid"] == user_uuid: return i + 1
+    return 0
+def _infer_compute_cap(gpu_name: str, backend: str) -> str:
+    """Fallback cc inference from GPU name when the client doesn't send
+    X-Client-Compute-Cap. Client header (when present) is authoritative."""
+    b = (backend or "").upper()
+    if b == "ROCM": return "gfx_unknown"
+    g = (gpu_name or "").lower().strip()
+    if not g: return ""
+    if any(x in g for x in ("gb10","dgx spark")):                          return "sm_121"
+    if any(x in g for x in ("gb200","b100","b200","grace blackwell")):     return "sm_100"
+    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "sm_120"
+    if any(x in g for x in ("h100","h200","gh200","hopper")):              return "sm_90"
+    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40",
+                            "l4 ","l40","rtx 6000 ada")):                  return "sm_89"
+    if "a100" in g:                                                         return "sm_80"
+    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30",
+                            "a6000","a5000","a4000","a10g","a10","a30","a40")): return "sm_86"
+    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx",
+                            "quadro rtx")):                                 return "sm_75"
+    if "v100" in g:                                                         return "sm_70"
+    if any(x in g for x in ("1080","1070","1060","1050","titan x")):        return "sm_61"
+    return ""
+
+def _compute_cap_for(client_key: str) -> str:
+    return (client_hardware.get(client_key) or {}).get("compute_cap") or ""
+
+def _pool_ccs(pool: dict) -> set:
+    """Distinct compute capabilities across the pool's clients. Empty if unknown."""
+    return {cc for c in pool["clients"] if (cc := _compute_cap_for(c))}
+
+def _parse_bool_header(v) -> Optional[bool]:
+    if v is None: return None
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes"): return True
+    if s in ("0", "false", "no"): return False
+    return None
+
+def _client_opt_caps(client_key: str) -> tuple:
+    """Returns (can_fp32, can_8bit).
+    Preference order:
+      1. Explicit X-Client-Optim-Can-Fp32 / X-Client-Optim-Can-8bit headers (v2.6+)
+      2. Fallback: infer can_8bit from reported native optimizer
+         (can_fp32 is always True — every backend supports torch.optim.AdamW)
+    """
+    hw = client_hardware.get(client_key) or {}
+    can_fp32 = hw.get("optim_can_fp32")
+    can_8bit = hw.get("optim_can_8bit")
+    if can_fp32 is None: can_fp32 = True
+    if can_8bit is None:
+        native = (hw.get("optim") or "").lower()
+        can_8bit = native in ("adamw8bit", "adamw8", "adamw_8bit", "8bit")
+    return bool(can_fp32), bool(can_8bit)
+
+def _norm_opt(s) -> str:
+    s = str(s or "any").lower()
+    if s in ("adamw32", "adamw_fp32", "adamw", "fp32"): return "adamw_fp32"
+    if s in ("adamw8", "adamw_8bit", "8bit", "adamw8bit"): return "adamw8bit"
+    return s
+
+def _pool_target_optimizer(pool: dict) -> str:
+    """Pool-wide optimizer, decided by the WEAKEST LINK.
+    - All members report can_8bit → 'adamw8bit'
+    - Any member reports can_8bit=0 → 'adamw_fp32' (everyone downgrades)
+    - Solo power user → honor native
+
+    The pool activates with one shared optimizer, so every member runs the
+    same algorithm and the cross-check sees the same numerical path.
+    """
+    if pool.get("power") and len(pool["clients"]) == 1:
+        native = _norm_opt((client_hardware.get(pool["clients"][0]) or {}).get("optim"))
+        return "adamw8bit" if native == "adamw8bit" else "adamw_fp32"
+    for c in pool["clients"]:
+        _can_fp32, can_8bit = _client_opt_caps(c)
+        if not can_8bit:
+            return "adamw_fp32"
+    return "adamw8bit"
+
+# ============ CLIENT IDENTITY ============
+def _peer_in_trusted(request: Request) -> bool:
+    peer = request.client.host if request.client else ""
+    try: a = ipaddress.ip_address(peer)
+    except Exception: return False
+    return any(a in n for n in HARDEN["TRUSTED_PROXY_NETS"])
+
+# ════════════════════════════════════════════════════════════════════
+# DROP-IN: country detection from Cloudflare CF-IPCountry
+# ════════════════════════════════════════════════════════════════════
+
+# ══════════════════════════════════════════════════════════════════════
+# PATCH: IP-based country lookup (fallback when cf-ipcountry unavailable)
+# Install one of:
+#   pip install iptocc     # ~2 MB, data bundled, no external file
+#   pip install geoip2     # needs GeoLite2-Country.mmdb next to server.py
+# ══════════════════════════════════════════════════════════════════════
+_GEOIP_BACKEND = None
+_IPT_OCC_LOOKUP = None
+_GEOIP2_READER  = None
+
+try:
+    from iptocc import country_code as _IPT_OCC_LOOKUP  # noqa: F401
+    _GEOIP_BACKEND = "iptocc"
+except ImportError:
+    _IPT_OCC_LOOKUP = None
+    try:
+        import geoip2.database as _geoip2  # noqa: F401
+        _mmdb = BASE_DIR / "GeoLite2-Country.mmdb"
+        if _mmdb.exists():
+            _GEOIP2_READER = _geoip2.Reader(str(_mmdb))
+            _GEOIP_BACKEND = "geoip2"
+    except ImportError:
+        _geoip2 = None
+        _GEOIP2_READER = None
+
+if _GEOIP_BACKEND:
+    log.info(f"🌍 IP country fallback: {_GEOIP_BACKEND}")
+else:
+    log.info("🌍 IP country fallback: DISABLED (pip install iptocc to enable)")
+
+
+def _lookup_country_by_ip(ip: str) -> Optional[str]:
+    """Best-effort ISO-3166 alpha-2 country from an IP. Returns None on miss."""
+    if not ip or ip == "unknown":
+        return None
+    ip = ip.strip("[]")
+    if _GEOIP_BACKEND == "iptocc" and _IPT_OCC_LOOKUP is not None:
+        try:
+            cc = _IPT_OCC_LOOKUP(ip)
+            if cc and len(cc) == 2 and cc.upper() != "XX":
+                return cc.upper()
+        except Exception:
+            return None
+    elif _GEOIP_BACKEND == "geoip2" and _GEOIP2_READER is not None:
+        try:
+            resp = _GEOIP2_READER.country(ip)
+            if resp and resp.country.iso_code:
+                return resp.country.iso_code.upper()
+        except Exception:
+            return None
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════════
+# PATCH: persistent country store (survives restart, powers mode=all_time)
+# ══════════════════════════════════════════════════════════════════════
+USER_COUNTRIES_FILE = DATA_DIR / "user_countries.json"
+user_countries: Dict[str, dict] = {}
+user_countries_lock = threading.Lock()
+_country_save_pending = False
+
+
+def _canonical_country_id(client_key: str) -> str:
+    """Dedup per user (3 devices → 1 person). Anonymous stays per-IP."""
+    uid = _user_id_from_key(client_key)   # resolved at runtime, fine
+    return f"user:{uid}" if uid else client_key
+
+
+def _load_user_countries():
+    global user_countries
+    try:
+        if USER_COUNTRIES_FILE.exists():
+            with open(USER_COUNTRIES_FILE, "r", encoding="utf-8") as f:
+                user_countries = json.load(f)
+            log.info(f"🌍 Loaded {len(user_countries)} persisted country entries")
+    except Exception as e:
+        log.warning(f"country load failed: {e}")
+        user_countries = {}
+
+
+def _save_user_countries():
+    global _country_save_pending
+    _country_save_pending = False
+    try:
+        with user_countries_lock:
+            snapshot = dict(user_countries)
+        tmp = USER_COUNTRIES_FILE.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f, indent=2, sort_keys=True)
+        os.replace(tmp, USER_COUNTRIES_FILE)
+    except Exception as e:
+        log.warning(f"country save failed: {e}")
+
+
+def _schedule_country_save():
+    """Debounce: at most one disk write per 60s, covering all changes."""
+    global _country_save_pending
+    with user_countries_lock:
+        if _country_save_pending:
+            return
+        _country_save_pending = True
+    t = threading.Timer(60.0, _save_user_countries)
+    t.daemon = True
+    t.start()
+
+
+def _record_user_country(client_key: str, cc: str, ip: str = ""):
+    now = time.time()
+    cid = _canonical_country_id(client_key)
+    with user_countries_lock:
+        entry = user_countries.get(cid)
+        if entry:
+            entry["country"]   = cc
+            entry["last_seen"] = now
+            if ip: entry["last_ip"] = ip
+        else:
+            user_countries[cid] = {
+                "country":    cc,
+                "first_seen": now,
+                "last_seen":  now,
+                "last_ip":    ip or "",
+            }
+    _schedule_country_save()
+
+def get_client_country(request: Request) -> Optional[str]:
+    """Prefer cf-ipcountry when the peer is trusted.
+    Fall back to IP-based lookup so this works even without Cloudflare."""
+    raw = request.headers.get("cf-ipcountry")
+    if raw:
+        cc = raw.strip().upper()
+        if len(cc) == 2 and cc != "XX":
+            if _peer_in_trusted(request):
+                return cc
+    return _lookup_country_by_ip(get_client_ip(request))
+
+
+try:
+    import pycountry as _pycountry
+except ImportError:
+    _pycountry = None
+
+_ALPHA2_NUMERIC: Optional[dict] = None
+
+def _alpha2_to_numeric(cc: str) -> Optional[str]:
+    """'US' -> '840'. pycountry when available, else a built-in fallback
+    for the ~60 most likely countries (enough to render the map even
+    if you don't install pycountry)."""
+    global _ALPHA2_NUMERIC
+    if _ALPHA2_NUMERIC is None:
+        m: dict = {}
+        if _pycountry is not None:
+            for c in _pycountry.countries:
+                a, n = getattr(c, "alpha_2", None), getattr(c, "numeric", None)
+                if a and n:
+                    m[a.upper()] = n
+        if not m:
+            m = {
+                "US":"840","GB":"826","FR":"250","DE":"276","JP":"392","CN":"156",
+                "IN":"356","BR":"076","RU":"643","CA":"124","AU":"036","NL":"528",
+                "ES":"724","IT":"380","KR":"410","MX":"484","PL":"616","SE":"752",
+                "NO":"578","FI":"246","DK":"208","CH":"756","AT":"040","BE":"056",
+                "IE":"372","PT":"620","GR":"300","TR":"792","IL":"376","AE":"784",
+                "SA":"682","ZA":"710","NG":"566","EG":"818","KE":"404","AR":"032",
+                "CL":"152","CO":"170","PE":"604","VE":"862","UA":"804","CZ":"203",
+                "RO":"642","HU":"348","BG":"100","SG":"702","MY":"458","TH":"764",
+                "VN":"704","PH":"608","ID":"360","NZ":"554","HK":"344","TW":"158",
+                "XK":"383",
+            }
+        _ALPHA2_NUMERIC = m
+    return _ALPHA2_NUMERIC.get((cc or "").upper())
+
+
+def stamp_client_country(request: Request) -> Optional[str]:
+    """Stamp client_hardware[ck]['country'] and persist to user_countries.
+    Cheap, idempotent, safe to call on every request."""
+    try:
+        cc = get_client_country(request)
+        if not cc:
+            return None
+        ck = get_client_key(request)
+        hw = client_hardware.get(ck)
+        if hw is not None and hw.get("country") != cc:
+            hw["country"] = cc
+        _record_user_country(ck, cc, get_client_ip(request))
+        return cc
+    except Exception:
+        return None
+
+def get_client_ip(request: Request) -> str:
+    # Forwarding headers are only believed from a trusted proxy; anyone else could forge them.
+    nets = HARDEN["TRUSTED_PROXY_NETS"]
+    if _peer_in_trusted(request):
+        cf = request.headers.get("cf-connecting-ip")
+        if cf: return cf.strip()
+        fwd = request.headers.get("x-forwarded-for")
+        if fwd:
+            for hop in reversed([h.strip() for h in fwd.split(",") if h.strip()]):
+                try:
+                    if not any(ipaddress.ip_address(hop) in n for n in nets): return hop
+                except Exception: continue
+    return request.client.host if request.client else "unknown"
+
+# ============ v2.4: MULTI-DEVICE ============
+# A single account can run training on multiple devices. Each device sends a
+# stable X-Client-Device header (persisted client-side as device_id.json). The
+# server keys every per-client dict on "user:<uuid>:dev:<device>" so two
+# devices are treated as distinct training clients (separate pools, separate
+# delta slots, separate quotas, separate hardware sigs). User-level operations
+# (bans, flags, trust credit, token accounting) still key on the bare UUID.
+_DEVICE_ID_RE = re.compile(r'[^A-Za-z0-9_-]')
+
+def _sanitize_device_id(raw: Optional[str]) -> Optional[str]:
+    if not raw: return None
+    s = _DEVICE_ID_RE.sub('', str(raw))[:32]
+    return s or None
+
+def _user_id_from_key(client_key: str) -> Optional[str]:
+    """Extract user UUID from 'user:<uuid>' or 'user:<uuid>:dev:<device>'.
+    Returns None for 'ip:<ip>' or anything else."""
+    if not client_key or not client_key.startswith("user:"):
+        return None
+    rest = client_key[5:]
+    if ":dev:" in rest:
+        return rest.split(":dev:", 1)[0] or None
+    return rest or None
+
+def get_client_key(request: Request) -> str:
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+        # Runs on the event loop (country middleware); one dict read is atomic, and taking users_lock
+        # here would stall every request behind a users.json rewrite.
+        user_uuid = users_db["tokens"].get(token)
+        if user_uuid:
+            dev = _sanitize_device_id(request.headers.get("X-Client-Device"))
+            return f"user:{user_uuid}:dev:{dev}" if dev else f"user:{user_uuid}"
+    # Anonymous clients stay ip-keyed — no device suffix, keeps NAT ambiguity intact
+    return f"ip:{get_client_ip(request)}"
+
+def _banned_reason(request: Request) -> Optional[str]:
+    ck = get_client_key(request)
+    if _is_client_banned(ck): return f"client banned ({ck})"
+    uid = _user_id_from_key(ck)
+    if uid and _is_user_banned(uid): return f"account suspended ({uid})"
+    if is_blacklisted(get_client_ip(request)): return "subnet temporarily blacklisted"
+    return None
+
+# ============ MINIMUM CLIENT VERSION ============
+MIN_CLIENT_VERSION_FILE = CHECKPOINT_DIR / "min_client_version.json"
+_min_client_version = ""
+_block_unversioned = os.getenv("CROWDGPT_BLOCK_UNVERSIONED", "0") == "1"
+
+def _vtuple(v) -> tuple:
+    try: return tuple(int(x) for x in str(v).strip().split("-")[0].split(".")[:4])
+    except Exception: return ()
+def _load_min_client_version() -> str:
+    try: return str(json.loads(MIN_CLIENT_VERSION_FILE.read_text()).get("min", "")) if MIN_CLIENT_VERSION_FILE.exists() else ""
+    except Exception: return ""
+def _set_min_client_version(v: str) -> None:
+    global _min_client_version
+    _min_client_version = v
+    tmp = MIN_CLIENT_VERSION_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"min": v, "set_at": time.time()})); os.replace(tmp, MIN_CLIENT_VERSION_FILE)
+_min_client_version = _load_min_client_version()
+
+def _version_gate(request: Request):
+    if not _min_client_version: return None
+    hdr = request.headers.get("X-Client-Version")
+    if hdr is None:
+        if not _block_unversioned: return None
+        cv = (0,)
+    else:
+        cv = _vtuple(hdr)
+        if not cv: cv = (0,)
+    if cv >= _vtuple(_min_client_version): return None
+    return Response(content=json.dumps({"status": "update_required", "minVersion": _min_client_version,
+                                        "message": f"Client {hdr or 'unknown'} is too old; update to {_min_client_version}+"}).encode(),
+                    status_code=426, media_type="application/json", headers={"X-Status": "update"})
+
+# ============ SUBNET HELPERS ============
+def get_subnet(ip: str) -> str:
+    if not ip or ip == "unknown": return "unknown"
+    parts = ip.split(".")
+    if len(parts) == 4: return ".".join(parts[:3]) + ".0/24"
+    return ip
+def is_blacklisted(ip: str) -> bool:
+    subnet = get_subnet(ip)
+    if subnet in blacklisted_subnets:
+        if time.time() < blacklisted_subnets[subnet]: return True
+        del blacklisted_subnets[subnet]
+    return False
+def ban_subnet(ip: str, reason: str, hours: int = 24):
+    PUB.event("subnet_ban", hours=hours, reason=reason)
+    subnet = get_subnet(ip)
+    blacklisted_subnets[subnet] = time.time() + hours * 3600
+    log.warning(f"🔨 BANNED {subnet} for {hours}h — {reason}")
+
+def _flag_byzantine(client_key: str, client_ip: str, reason: str):
+    PUB.event("flag", user=PUB.who(client_key), reason=reason)
+    log.warning(f"🚩 BYZANTINE FLAG: {client_key} ({client_ip}) — {reason}")
+    with users_lock:
+        uid = _user_id_from_key(client_key)
+        if uid and uid in users_db["users"]:
+            u = users_db["users"][uid]
+            u["stats"]["byzantine_flags"] = u["stats"].get("byzantine_flags", 0) + 1
+            u["stats"]["last_flag"] = datetime.now(timezone.utc).isoformat()
+            u["stats"]["last_flag_reason"] = reason
+            save_users_db()
+    if client_ip and client_ip != "unknown":
+        subnet = get_subnet(client_ip)
+        byzantine_flag_counts[subnet] = byzantine_flag_counts.get(subnet, 0) + 1
+        if byzantine_flag_counts[subnet] >= CROSS_CHECK["BAN_THRESHOLD"]:
+            ban_subnet(client_ip, f"subnet has {byzantine_flag_counts[subnet]} byzantine flags")
+
+# Deltas whose client declared an OOM-driven batch reduction. They are still
+# judged by the objective gate; they are only spared the byzantine flag, because a
+# smaller effective batch is a legitimate hardware response, not an attack. Before
+# this, a 16 GB volunteer that halved its batch changed its own hardware signature
+# mid-life and its deltas were flagged as cross-check outliers.
+_OOM_EXEMPT = {"count": 0}
+
+
+def _describe_delta_config(md: dict) -> str:
+    """The configuration a peer declared when it submitted, on the flag line.
+
+    A flag without the submitter's own numbers is unactionable. Both false-positive
+    classes this project has hit looked like cheating from the reason alone: a small
+    card halving its batch after an OOM (now declared via oomDownscales) and a
+    pre-degraded CPU-head client embedding from a bf16 cast. Neither was visible in
+    "cross-check outlier in pool X".
+    """
+    keys = ("paradigm", "declaredBatchSize", "actualBatchSize", "oomDownscales",
+            "actualSteps", "headOnGpu", "headDtype", "streamDtype")
+    parts = [f"{k}={md[k]}" for k in keys if md.get(k) is not None]
+    loss = md.get("lastLoss")
+    if isinstance(loss, (int, float)):
+        parts.append(f"loss={float(loss):.4f}")
+    tokens = md.get("tokensProcessed")
+    if isinstance(tokens, (int, float)):
+        parts.append(f"tokens={int(tokens)}")
+    return " ".join(parts) if parts else "no declared config"
+
+
+def _flag_byzantine_from_delta(path: str, reason: str):
+    try:
+        with open(path, 'rb') as f:
+            ml = struct.unpack('<I', f.read(4))[0]
+            md = json.loads(f.read(ml).decode('utf-8'))
+        downscales = int(md.get("oomDownscales") or 0)
+        if downscales > 0:
+            _OOM_EXEMPT["count"] += 1
+            log.info(f"🩹 {md.get('nodeKey', 'unknown')}: declared {downscales} OOM "
+                     f"downscale(s) — not flagging ({reason}); the delta is still judged "
+                     f"by the objective gate")
+            return
+        _flag_byzantine(md.get("nodeKey", "unknown"), md.get("nodeIp", "unknown"),
+                        f"{reason} [{_describe_delta_config(md)}]")
+    except Exception as e: log.warning(f"Could not flag delta {path}: {e}")
+
+# ============ DATASET STATE ============
+def save_dataset_state():
+    try:
+        _write_json_atomic(DATASET_CACHE_FILE, {"datasetInfo": dataset_info, "dataPosition": data_position,
+                                                "datasetStats": dataset_stats})
+    except Exception as e: log.error(f"❌ save_dataset_state: {e}")
+
+def load_dataset_state():
+    global dataset_info, data_position, dataset_stats
+    try:
+        if DATASET_CACHE_FILE.exists():
+            with open(DATASET_CACHE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
+            dataset_info.update(state.get("datasetInfo", {}))
+            data_position.update(state.get("dataPosition", {}))
+            dataset_stats.update(state.get("datasetStats", {}))
+            log.info(f"📂 dataset state: epoch={data_position.get('epoch')} pos={data_position.get('permutationPos')} chunk={data_position.get('currentChunkIdx')}")
+    except Exception as e: log.error(f"❌ load_dataset_state: {e}")
+
+# ============ HF CHUNK DISCOVERY ============
+def _discover_hf_chunk_indices() -> Optional[List[int]]:
+    if not HF_ENABLED: return None
+    try:
+        api = HfApi(token=HF_TOKEN)
+        files = api.list_repo_files(DATASET_REPO_ID, repo_type="dataset")
+        indices = set()
+        for f in files:
+            m = re.search(r'(?:^|/)chunk_(\d+)\.bin$', f)
+            if m: indices.add(int(m.group(1)))
+        if indices: return sorted(indices)
+        log.warning(f"⚠️ No chunk_*.bin files in HF dataset {DATASET_REPO_ID}")
+        return None
+    except Exception as e:
+        log.warning(f"⚠️ Could not query HF dataset: {e}"); return None
+
+def _discover_local_chunk_indices() -> Optional[List[int]]:
+    chunks_dir = BASE_DIR / "chunks"
+    if not chunks_dir.exists(): return None
+    indices = []
+    for f in chunks_dir.iterdir():
+        m = re.match(r'^chunk_(\d+)\.bin$', f.name)
+        if m: indices.append(int(m.group(1)))
+    return sorted(indices) if indices else None
+
+def _reconcile_chunk_indices():
+    hf_indices = _discover_hf_chunk_indices()
+    local_indices = _discover_local_chunk_indices()
+    old_total = int(dataset_info.get("totalChunks", 0) or 0)
+    old_indices = dataset_info.get("validChunkIndices")
+    if hf_indices is not None: source, indices = "HF", hf_indices
+    elif local_indices is not None: source, indices = "local", local_indices
+    else:
+        source = "config"; fallback_total = int(DATASET_CONFIG.get("totalChunks", 100))
+        indices = list(range(fallback_total))
+        log.warning(f"⚠️ Chunk discovery failed; fallback to config range(0..{fallback_total-1})")
+    dataset_info["validChunkIndices"] = indices
+    dataset_info["totalChunks"] = len(indices)
+    changed = old_total != len(indices) or (old_indices is not None and old_indices != indices)
+    if changed:
+        log.warning(f"🔧 Chunk indices reconciled ({source}): {old_total} → {len(indices)}")
+        data_position["permutation"] = []; data_position["permutationPos"] = 0
+        data_position["consumed_through_pos"] = -1
+        data_position["currentChunkIdx"] = indices[0]
+    else: log.info(f"✅ Chunk indices verified ({source}): count={len(indices)}")
+    dataset_info["initialized"] = True
+    dataset_info["lastChecked"] = datetime.now(timezone.utc).isoformat()
+    save_dataset_state()
+
+def initialize_dataset(): _reconcile_chunk_indices()
+
+# ============ CHUNK SCHEDULER ============
+def _generate_epoch_permutation(n: int) -> List[int]:
+    valid = dataset_info.get("validChunkIndices") or []
+    perm = list(valid) if valid else list(range(n))
+    if FL_CONFIG.get("SHUFFLE_CHUNKS", True): random.shuffle(perm)
+    return perm
+
+def _ensure_permutation() -> bool:
+    valid = dataset_info.get("validChunkIndices") or []
+    expected_len = len(valid) if valid else dataset_info.get("totalChunks", 0)
+    if expected_len <= 0: return False
+    perm = data_position.get("permutation") or []
+    needs_regen = len(perm) != expected_len
+    if not needs_regen and valid:
+        valid_set = set(valid)
+        needs_regen = any(idx not in valid_set for idx in perm)
+    if not needs_regen: return False
+    data_position["permutation"] = _generate_epoch_permutation(expected_len)
+    data_position["permutationPos"] = 0
+    data_position["consumed_through_pos"] = -1
+    data_position["currentChunkIdx"] = data_position["permutation"][0]
+    log.info(f"🎲 New epoch permutation ({expected_len} chunks) → first chunk {data_position['currentChunkIdx']}")
+    return True
+
+def _advance_chunk_pointer():
+    global data_position, dataset_stats
+    if _ensure_permutation():
+        dataset_stats["totalShardsProcessed"] += 1
+        dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+        return
+    total = len(data_position.get("permutation", []))
+    if total <= 0: return
+    data_position["permutationPos"] += 1
+    if data_position["permutationPos"] >= total:
+        data_position["epoch"] += 1
+        dataset_stats["epochsCompleted"] += 1
+        data_position["permutation"] = _generate_epoch_permutation(total)
+        data_position["permutationPos"] = 0
+        data_position["consumed_through_pos"] = -1
+        log.info(f"🔄 epoch {data_position['epoch']} started")
+    data_position["currentChunkIdx"] = data_position["permutation"][data_position["permutationPos"]]
+    dataset_stats["totalShardsProcessed"] += 1
+    dataset_stats["lastUpdate"] = datetime.now(timezone.utc).isoformat()
+
+def _crash_recovery():
+    perm = data_position.get("permutation", [])
+    if not perm: return
+    pos = data_position.get("permutationPos", 0)
+    consumed = data_position.get("consumed_through_pos", -1)
+    if consumed < pos: return
+    old_pos = pos
+    data_position["permutationPos"] = pos + 1
+    if data_position["permutationPos"] >= len(perm):
+        data_position["epoch"] += 1
+        data_position["permutation"] = _generate_epoch_permutation(len(perm))
+        data_position["permutationPos"] = 0
+        data_position["consumed_through_pos"] = -1
+    data_position["currentChunkIdx"] = data_position["permutation"][data_position["permutationPos"]]
+    log.info(f"🔄 Crash recovery: pos {old_pos} → {data_position['permutationPos']}")
+    save_dataset_state()
+
+def _active_client_count() -> int:
+    now = time.time()
+    return sum(1 for ts in active_clients.values() if now - ts < FL_CONFIG["IP_TIMEOUT_S"])
+
+# ============ GPU CLASSIFICATION ============
+def _gpu_arch_class(gpu_name: str) -> str:
+    g = (gpu_name or "").lower().strip()
+    if not g: return "unknown"
+    if any(x in g for x in ("gb10","gb200","b100","b200","dgx spark","grace blackwell")): return "blackwell_dc"
+    if any(x in g for x in ("5090","5080","5070","5060","5050","rtx 50")): return "blackwell_rtx"
+    if any(x in g for x in ("h100","h200","gh200","hopper")): return "hopper"
+    if any(x in g for x in ("4090","4080","4070","4060","4050","rtx 40","l4 ","l40","rtx 6000 ada")): return "ada"
+    if any(x in g for x in ("3090","3080","3070","3060","3050","rtx 30","a100","a6000","a5000","a4000","a10g","a10","a30","a40")): return "ampere"
+    if any(x in g for x in ("2080","2070","2060","rtx 20","t4","titan rtx","quadro rtx")): return "turing"
+    if any(x in g for x in ("1080","1070","1060","1050","titan x","titan v")): return "pascal"
+    if "v100" in g: return "volta"
+    if "arc" in g: return "intel_arc"
+    if any(x in g for x in ("radeon","mi250","mi300","mi210","mi100")): return "rocm"
+    return "unknown"
+
+def _gpu_card_class(gpu_name: str) -> str:
+    g = (gpu_name or "").lower().strip()
+    if not g: return "unknown"
+    if any(x in g for x in ("gb10","dgx spark","grace blackwell")): return "gb10"
+    for x in ("5090","5080","5070","5060","5050","h100","h200","gh200",
+              "4090","4080","4070","4060","4050","3090","3080","3070","3060","3050",
+              "2080","2070","2060","1660","1650","1080","1070","1060","1050"):
+        if x in g: return x
+    if "l40" in g: return "l40"
+    if "l4 " in g or g.endswith(" l4"): return "l4"
+    for x in ("a100","a6000","a5000","a4000","a10g","a10","a30","a40"):
+        if x in g: return x
+    if "t4" in g: return "t4"
+    if "v100" in g: return "v100"
+    return _gpu_arch_class(gpu_name)
+
+def _pool_hardware_breakdown(pool_list) -> dict:
+    breakdown = {}
+    for pool in pool_list:
+        sig = pool.get("hardware_sig", ())
+        if len(sig) < 5: continue
+        key = f"{sig[0]}-{sig[2]}-{sig[4]}"
+        counts = breakdown.setdefault(key, {
+            "forming": 0, "training": 0, "idle": 0, "completing": 0, "clients": 0
+        })
+        status = pool.get("status")
+        if status in counts:
+            counts[status] += 1
+        counts["clients"] += len(pool.get("clients", []))
+    return breakdown
+
+def _force_fp32_arch(gpu_name: str) -> bool:
+    a = _gpu_arch_class(gpu_name)
+    return a in ("pascal", "turing", "volta", "hopper", "blackwell_dc", "unknown")
+
+# ============ MATCHMAKING (STRICT, FP32-FIRST, v2.3) ============
+def _hw_signature(client_key: str) -> tuple:
+    hw = client_hardware.get(client_key) or {}
+    backend  = (hw.get("backend")  or "?").upper()
+    bs       = int(hw.get("bs") or 0)
+    # Bucket on the value the client declared at startup, never on the live one:
+    # a 16 GB card that halves its batch after an OOM is the same machine, and
+    # re-bucketing it here is what made its deltas look like a different peer's.
+    declared = int(hw.get("bs_declared") or 0) or bs
+    bucket   = (1 << (declared.bit_length() - 1)) if declared > 0 else 0
+    autocast = (hw.get("autocast") or "any").lower()
+    if POOL_BF16 == "off": autocast = "fp32"     # pools never train in bf16; fp32 pools accept any client
+    optim    = (hw.get("optim")    or "any").lower()
+    gpu      = hw.get("gpu") or ""
+    cc       = (hw.get("compute_cap") or "").lower()
+    engram   = bool(hw.get("engram", True))
+    return (backend, bucket, autocast, optim, _gpu_arch_class(gpu), _gpu_card_class(gpu), cc, engram)
+
+def _pools_compatible(client_sig: tuple, pool_sig: tuple) -> bool:
+    """v2.3 ASYMMETRIC matching — backend exact, optimizer normalize+wildcard,
+    autocast asymmetric (FP32 pool accepts anyone; BF16 pool requires bf16).
+
+    Optimizer aliases:
+      adamw32 / adamw_fp32 / adamw / fp32  → adamw_fp32
+      adamw8 / adamw_8bit / 8bit           → adamw8bit
+    fp32-AdamW and 8bit-AdamW are allowed to mix in the same pool; 'any'
+    stays a wildcard on either side. Real divergence is caught by the
+    mandatory cross-check (5× threshold).
+
+    Autocast rule (asymmetric):
+      * FP32 pool: accepts bf16 OR fp32 clients (joiner trains in fp32 via
+        task-payload crossCheck.targetAutocast).
+      * BF16 pool: accepts only bf16-native clients.
+      * Other / any: require exact autocast match.
+
+    Arch is intentionally ignored (cross-arch tolerated at 5× threshold)."""
+    if len(client_sig) < 4 or len(pool_sig) < 4: return False
+    if client_sig[0] != pool_sig[0]: return False  # backend exact
+    # Pools saved before the Engram flag have 7-entry signatures; treat them as Engram pools.
+    c_engram = client_sig[7] if len(client_sig) > 7 else True
+    p_engram = pool_sig[7] if len(pool_sig) > 7 else True
+    if c_engram != p_engram: return False  # an Engram-less delta has no Engram tail to merge
+
+    def _norm_opt(s):
+        s = str(s or "any").lower()
+        if s in ("adamw32", "adamw_fp32", "adamw", "fp32"): return "adamw_fp32"
+        if s in ("adamw8", "adamw_8bit", "8bit"):           return "adamw8bit"
+        return s
+    c_opt = _norm_opt(client_sig[3])
+    p_opt = _norm_opt(pool_sig[3])
+    if c_opt != "any" and p_opt != "any" and c_opt != p_opt:
+        if {c_opt, p_opt} != {"adamw_fp32", "adamw8bit"}:
+            return False
+
+    pool_ac   = str((pool_sig[2]   if len(pool_sig)   > 2 else "any") or "any").lower()
+    client_ac = str((client_sig[2] if len(client_sig) > 2 else "any") or "any").lower()
+    if pool_ac == "fp32": return True
+    if pool_ac == "bf16":
+        if client_ac != "bf16": return False
+        if POOL_BF16 in ("arch", "strict"):
+            # sig = (backend, bucket, autocast, optim, arch_class, card_class, cc)
+            if len(client_sig) < 7 or len(pool_sig) < 7: return False
+            if not client_sig[6] or client_sig[6] != pool_sig[6] or client_sig[4] != pool_sig[4]: return False   # same generation
+            if POOL_BF16 == "strict" and client_sig[5] != pool_sig[5]: return False                                 # same card model
+        return True
+    return pool_ac == client_ac
+
+def _autocast_rank(pool_or_sig) -> int:
+    """Rank autocast precision for matchmaking priority.
+    Lower = higher priority. FP32 (0) beats BF16 (1) beats any/other (2)."""
+    try:
+        if isinstance(pool_or_sig, dict):
+            sig = pool_or_sig.get("hardware_sig") or ()
+        else:
+            sig = pool_or_sig
+        ac = (sig[2] if len(sig) > 2 else "any") or "any"
+        ac = str(ac).lower()
+    except Exception:
+        ac = "any"
+    if ac == "fp32": return 0
+    if ac == "bf16": return 1
+    return 2
+
+def _pool_target_autocast(pool: dict) -> str:
+    # Power-solo: preserve native autocast (single client, no cohort to match)
+    if pool.get("power") and len(pool["clients"]) == 1:
+        hw = client_hardware.get(pool["clients"][0]) or {}
+        native = (hw.get("autocast") or "any").lower()
+        return native if native in ("bf16", "fp32") else "fp32"
+
+    if POOL_BF16 == "off": return "fp32"
+    pccs = _pool_ccs(pool)
+    if len(pccs) <= 1:
+        # Homogeneous (or unknown) → use the pool's creation autocast.
+        pool_ac = str((pool["hardware_sig"][2] if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
+        if pool_ac in ("fp32", "bf16"): return pool_ac
+        return "bf16"   # unknown native → safe default for homogeneous pools
+    # Mixed compute capabilities → fp32 for numerical alignment.
+    return "fp32"
+
+def _activate_pool(pool: dict):
+    global current_data_shard
+    with shard_lock:
+        if not dataset_info["initialized"]: initialize_dataset()
+        _ensure_permutation()
+        chunk_idx = data_position["currentChunkIdx"]
+        _advance_chunk_pointer()
+        save_dataset_state()
+    pool_id = pool["pool_id"]
+    task_id = f"round_{round_state['current_round']}_{pool_id}"
+    target_seed = _cohort_seed(pool_id)
+    # Bounds scale with the configured target; the default 500 keeps the old 100-2500 range.
+    BASE_STEPS = CROSS_CHECK["TARGET_LOCAL_STEPS"]
+    slowest_client = min(pool["clients"], key=lambda c: client_hardware.get(c, {}).get("vram_gb", 100.0))
+    hw = client_hardware.get(slowest_client, {})
+    vram_gb = hw.get("vram_gb", 8.0)
+    client_bs = max(1, hw.get("bs", 1))
+    hw_multiplier = max(0.25, vram_gb / 8.0)
+    scaled_steps = int(BASE_STEPS * hw_multiplier)
+    target_steps = max(max(1, BASE_STEPS // 5), min(BASE_STEPS * 5, scaled_steps))
+    pool_autocast = _pool_target_autocast(pool)
+    pool_optimizer = _pool_target_optimizer(pool)
+    pool["target_autocast"] = pool_autocast
+    pool["target_optimizer"] = pool_optimizer
+    log.info(f"⚙️ Pool {pool_id} pacing: Slowest VRAM={vram_gb:.1f}GB → "
+             f"targetLocalSteps={target_steps}; targetAutocast={pool_autocast}; "
+             f"targetOptimizer={pool_optimizer}")
+    pool.update({"status": "training", "chunk_idx": chunk_idx, "task_id": task_id,
+        "target_seed": target_seed, "activated_at": time.time(), "target_steps": target_steps})
+    db["tasks"][task_id] = {
+        "poolId": pool_id, "shardId": pool_id, "chunkIdx": chunk_idx,
+        "round": round_state["current_round"], "createdAt": int(time.time() * 1000),
+        "poolClients": list(pool["clients"]), "targetSeed": target_seed,
+        "targetLocalSteps": target_steps, "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
+        "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
+        "targetAutocast": pool_autocast,
+        "targetOptimizer": pool_optimizer,
+    }
+    with shard_lock:
+        current_data_shard.update({"chunkIdx": chunk_idx, "shardId": pool_id,
+            "assignedClients": list(pool["clients"]), "createdAt": int(time.time() * 1000),
+            "round": round_state["current_round"], "consumed": False})
+    _persist_pool_activated(pool)
+    PUB.event("pool_start", pool=pool_id, clients=len(pool["clients"]), chunk=chunk_idx, steps=target_steps, autocast=pool_autocast, power_solo=bool(pool.get("power")))
+    log.info(f"🎯 Pool {pool_id} activated → chunk {chunk_idx}, {len(pool['clients'])} clients, "
+             f"seed {target_seed}, steps={target_steps}, "
+             f"autocast={pool_autocast}, optimizer={pool_optimizer}")
+
+# ============ POWER USERS ============
+# Admin-designated accounts (see /api/admin/power_user).  They behave exactly like everybody else when a pool is
+# available, but never have to wait for peers: with no suitable pool they train SOLO immediately and can submit
+# back-to-back.  Solo deltas skip the cohort cross-check (there is nobody to compare with), so they are fenced:
+#   * only logged-in accounts can be power users (never anonymous ip: clients),
+#   * the usual submit-time checks still apply (finite, norm clamp, token clamp, ban/quota),
+#   * the aggregation re-checks norms, clips, and the loss ratchet can still roll everything back,
+#   * ALL solo power deltas of a round are merged into ONE pseudo-pool, so however often a power user submits,
+#     the group counts once, scaled by POWER_SOLO_WEIGHT (default 0.5 = half a cross-checked pool).
+POWER = {
+    "SOLO_WEIGHT": min(1.0, max(0.05, _env_float("CROWDGPT_POWER_SOLO_WEIGHT", 1.0))),
+    "SOLO_ENABLED": os.getenv("CROWDGPT_POWER_SOLO_ENABLED", "1") == "1",
+    # 1 (default): a power user joins ANY compatible forming pool that already has someone in it.
+    # 0: only join a pool that their arrival completes; otherwise train solo right away (never waits).
+    "JOIN_ANY_POOL": os.getenv("CROWDGPT_POWER_JOIN_ANY_POOL", "0") == "1",
+}
+POWER_POOL_ID = "power_solo"
+
+def _is_power_client(client_key: str) -> bool:
+    uid = _user_id_from_key(client_key)
+    if not uid: return False
+    with users_lock:
+        u = users_db["users"].get(uid)
+        return bool(u and u.get("power"))
+
+def _power_solo_start(client_key: str, pool: dict) -> dict:
+    """Called under pool_lock. A power user alone in a forming pool starts training right now."""
+    if (POWER["SOLO_ENABLED"] and pool["status"] == "forming"
+            and pool["clients"] == [client_key] and pools.get(pool["pool_id"]) is pool):
+        pool["power"] = True
+        log.info(f"⚡ {client_key}: power user, no pool available → training solo in {pool['pool_id']}")
+        _activate_pool(pool)
+    return pool
+
+def _run_power_solo_check(pool: dict) -> Optional[list]:
+    """Solo pool of a power user: no cohort to compare with, so only sanity checks."""
+    pool_id = pool["pool_id"]
+    items = list(pool["deltas"].items())
+    survivors = []
+    for ck, path in items:
+        if _compute_norm_server(path, MODEL_SIZE) <= 0:      # 0.0 == unreadable / NaN / Inf
+            log.warning(f"🚫 Power solo {ck}: delta unreadable or non-finite — discarded")
+            try: os.remove(path)
+            except Exception: pass
+            continue
+        survivors.append((ck, path))
+        uid = _user_id_from_key(ck)
+        if uid:
+            with users_lock:
+                u = users_db["users"].get(uid)
+                if u:
+                    u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
+                    save_users_db()
+    if not survivors: return None
+    log.info(f"⚡ Pool {pool_id}: power solo delta accepted (no cohort cross-check)")
+    return [(p, 1.0) for _, p in survivors]
+
+_merge_lock = threading.Lock()      # one merge at a time: the extra disk needed is bounded to ONE merged delta
+_MERGE_META_PAD = 512               # fixed-size header, rewritten in place at the end (no second copy of the file)
+
+def _merge_meta_bytes(meta: dict) -> bytes:
+    b = json.dumps(meta).encode("utf-8")
+    return b + b" " * (_MERGE_META_PAD - len(b))     # JSON tolerates trailing spaces
+
+def _merge_pool_deltas(pool_id: str, survivors: list, chunk_size: int = 10_000_000) -> Optional[str]:
+    """Merge multiple delta files into one weighted-average delta to save disk space."""
+    if len(survivors) <= 1:
+        return survivors[0][0] if survivors else None
+    with _merge_lock:
+        return _merge_pool_deltas_locked(pool_id, survivors, chunk_size)
+
+def _merge_pool_deltas_locked(pool_id: str, survivors: list, chunk_size: int) -> Optional[str]:
+    merged_path = str(DELTA_TEMP_DIR / f"merged_{pool_id}_{int(time.time()*1000)}.bin")
+    fds = []
+    try:
+        dfs = []
+        for path, _ in survivors:
+            try:
+                f = open(path, 'rb')
+                df = open_delta(path, MODEL_SIZE)
+                fds.append(f)
+                dfs.append(df)
+            except Exception as e:
+                log.error(f"Merge: cannot open {path}: {e}")
+                return None
+        total_tokens = sum(df.tokens for df in dfs)
+        merged_steps = None
+        for path, _w in survivors:
+            merged_steps = _delta_opt_steps(_delta_metadata(path))
+            if merged_steps is not None: break
+        meta_common = {"tokensProcessed": total_tokens, "tokens": total_tokens}
+        if merged_steps is not None: meta_common["optimizerSteps"] = int(merged_steps)
+        weights = [w for _, w in survivors]
+        wsum = sum(weights)
+        if wsum <= 0: wsum = 1.0
+        weights = [w / wsum for w in weights]
+        norm_sq = 0.0
+        engram_acc = {}
+        with open(merged_path, 'wb') as out_f:
+            out_f.write(struct.pack('<I', _MERGE_META_PAD))
+            out_f.write(_merge_meta_bytes({"delta_norm": 0.0, **meta_common}))
+            for offset in range(0, MODEL_SIZE, chunk_size):
+                read_size = min(chunk_size, MODEL_SIZE - offset)
+                sum_chunk = torch.zeros(read_size, dtype=torch.float32)
+                for f, df, w in zip(fds, dfs, weights):
+                    f.seek(df.base_offset + offset * 2)
+                    raw = f.read(read_size * 2)
+                    if len(raw) < read_size * 2:
+                        raise RuntimeError(f"Short read from {df.path}")
+                    arr = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
+                    sum_chunk += arr * w
+                out_f.write(sum_chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes())
+                norm_sq += float((sum_chunk * sum_chunk).sum().item())
+            for f, df, w in zip(fds, dfs, weights):
+                # Variable-length base blocks (sparse / framed codecs) declare their
+                # size; a dense delta leaves it at MODEL_SIZE * 2 and is unchanged.
+                f.seek(df.base_offset + getattr(df, "base_bytes", MODEL_SIZE * 2))
+                eng_count_bytes = f.read(4)
+                if len(eng_count_bytes) < 4: continue
+                eng_count = struct.unpack('<I', eng_count_bytes)[0]
+                if eng_count > 0:
+                    idx_bytes = f.read(eng_count * 4)
+                    val_bytes = f.read(eng_count * MODEL_CONFIG["dim"] * 2)
+                    if len(idx_bytes) < eng_count * 4 or len(val_bytes) < eng_count * MODEL_CONFIG["dim"] * 2:
+                        continue
+                    eng_idx = np.frombuffer(idx_bytes, dtype=np.uint32)
+                    eng_val = torch.frombuffer(bytearray(val_bytes), dtype=torch.uint16).view(torch.bfloat16).reshape(-1, MODEL_CONFIG["dim"]).to(torch.float32)
+                    for idx, val in zip(eng_idx.tolist(), eng_val):
+                        if idx not in engram_acc:
+                            engram_acc[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0]
+                        engram_acc[idx][0] += val * w
+                        engram_acc[idx][1] += w
+            if engram_acc:
+                indices = sorted(engram_acc.keys())
+                vals = []
+                for idx in indices:
+                    sum_val, sum_w = engram_acc[idx]
+                    vals.append(sum_val / sum_w if sum_w > 0 else sum_val)
+                eng_idx_arr = np.array(indices, dtype=np.uint32)
+                eng_val_arr = torch.stack(vals).to(torch.bfloat16).view(torch.uint16).numpy()
+                out_f.write(struct.pack('<I', len(eng_idx_arr)))
+                out_f.write(eng_idx_arr.tobytes())
+                out_f.write(eng_val_arr.tobytes())
+            else:
+                out_f.write(struct.pack('<I', 0))
+            out_f.seek(0)       # real header (same fixed length) now that the norm is known
+            out_f.write(struct.pack('<I', _MERGE_META_PAD))
+            out_f.write(_merge_meta_bytes({"delta_norm": math.sqrt(norm_sq), **meta_common}))
+        for path, _ in survivors:
+            try: os.remove(path)
+            except Exception: pass
+        return merged_path
+    except Exception as e:
+        log.error(f"Merge failed for pool {pool_id}: {e}")
+        try:
+            if os.path.exists(merged_path): os.remove(merged_path)
+        except Exception: pass
+        return None
+    finally:
+        for f in fds:
+            try: f.close()
+            except Exception: pass
+
+def _merge_power_solo(pool: dict, survivors: list):
+    entry = next((e for e in ready_pools if e.get("pool_id") == POWER_POOL_ID), None)
+    if entry is None:
+        entry = {"pool_id": POWER_POOL_ID, "chunk_idx": pool.get("chunk_idx"), "deltas": [],
+                 "_tokens": {}, "tokens": 0, "optimizerSteps": None}
+        ready_pools.append(entry)
+    for path, _w in survivors:
+        try: tok = max(1, int(open_delta(path, MODEL_SIZE).tokens))
+        except Exception: tok = 1
+        entry["_tokens"][path] = tok
+    total = sum(entry["_tokens"].values()) or 1
+    entry["tokens"] = total
+    _stats = _pool_delta_stats(survivors)
+    if _stats.get("optimizerSteps") is not None:
+        entry["optimizerSteps"] = _stats["optimizerSteps"]
+    paths_weights = [(p, POWER["SOLO_WEIGHT"] * t / total) for p, t in entry["_tokens"].items()]
+    total_w = sum(w for _, w in paths_weights)
+    if len(paths_weights) > 1:
+        merged = _merge_pool_deltas(POWER_POOL_ID, paths_weights)
+        if merged:
+            entry["deltas"] = [(merged, total_w)]
+            entry["_tokens"] = {merged: total}
+            log.info(f"📦 Power solo: merged {len(paths_weights)} deltas into 1")
+        else:
+            entry["deltas"] = paths_weights
+    else:
+        entry["deltas"] = paths_weights
+        
+def _matchmake(client_key: str, power: bool = False) -> dict:
+    """Strict matching, FP32-first, with solo-pool re-matching (v2.3).
+
+    Locked states:
+      * pool is 'training'                           → return pool, never touched
+      * pool is 'forming' and has 2+ clients         → return pool, never touched
+    Solo forming pools:
+      * kept as a fallback (no churn, no log)
+      * but the client also scans every other forming pool on each poll;
+        if a better-compatible pool is found, the solo pool is released
+        (or popped if empty) and the client migrates.
+
+    If no candidates and no solo pool → create a new pool from hw_sig."""
+    hw_sig = _hw_signature(client_key)
+    _mark_waiting(client_key, hw_sig)
+    my_cc = _compute_cap_for(client_key)
+    with pool_lock:
+        pid = client_pool_map.get(client_key)
+        existing_solo = None
+        if pid:
+            pool = pools.get(pid)
+            if pool is None:
+                # Pool was popped (cleanup, admin dissolve, etc.) — stale mapping
+                client_pool_map.pop(client_key, None)
+            else:
+                same_round = pool.get("round", round_state["current_round"]) == round_state["current_round"]
+                if not same_round:
+                    client_pool_map.pop(client_key, None)
+                elif pool["status"] == "training":
+                    _clear_waiting(client_key)
+                    return pool
+                elif pool["status"] == "forming" and len(pool["clients"]) > 1:
+                    return pool
+                elif pool["status"] == "forming" and len(pool["clients"]) == 1:
+                    existing_solo = pool
+                else:
+                    # Unexpected status; treat as stale
+                    client_pool_map.pop(client_key, None)
+
+        # Scan candidates, EXCLUDING our own solo pool
+        candidates = []
+        for pool in pools.values():
+            if pool is existing_solo: continue
+            if pool["status"] != "forming": continue
+            n_pool = len(pool["clients"])
+            if not POOL_POLICY.admits(n_pool, _waited_s(client_key),
+                                      pool_size=MATCHMAKING["POOL_SIZE"],
+                                      overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
+                                      starved_s=MATCHMAKING["STARVED_ADMIT_S"]):
+                continue
+            if not _pools_compatible(hw_sig, pool["hardware_sig"]): continue
+            # NEW: never let one actor occupy two slots in the same pool.
+            # Closes:
+            #   - one account + multiple X-Client-Device headers
+            #   - N accounts registered from one IP joining the same pool
+            #   - one anonymous host on the same IP joining twice
+            if _pool_contains_same_actor(pool, client_key):
+                log.info(f"🚫 {client_key}: skipping pool {pool['pool_id']} (same actor already present)")
+                continue
+            if power and not POWER["JOIN_ANY_POOL"] and n_pool + 1 < MATCHMAKING["POOL_SIZE"]: continue
+            candidates.append(pool)
+
+        best = None
+        if candidates:
+            def _priority(p):
+                pccs = _pool_ccs(p)
+                # 0 = same-cc (all pool members share my cc) → bf16 fast path
+                # 1 = anything else (mixed or unknown) → will be forced to fp32 at activation
+                same_cc = 0 if (pccs and my_cc and pccs == {my_cc}) else 1
+
+                # NEW v2.7: prefer pools that stay on 8bit if we can do 8bit,
+                # so 8bit-capable clients cluster and fp32-only clients don't
+                # force a whole pool of 8bit-native GPUs down to fp32.
+                _my_fp32, my_8bit = _client_opt_caps(client_key)
+                pool_all_8bit = all(
+                    _client_opt_caps(c)[1] for c in p["clients"]
+                )
+                joins_as_8bit = pool_all_8bit and my_8bit
+                if my_8bit:
+                    opt_pref = 0 if joins_as_8bit else 1
+                else:
+                    # We can only do fp32; any pool we join becomes fp32 anyway.
+                    opt_pref = 0
+
+                return (same_cc, opt_pref, _autocast_rank(p), -len(p["clients"]))
+            best = min(candidates, key=_priority)
+
+        if best is not None:
+            if existing_solo is not None:
+                try: existing_solo["clients"].remove(client_key)
+                except ValueError: pass
+                if not existing_solo["clients"]:
+                    pools.pop(existing_solo["pool_id"], None)
+                    _persist_pool_removed(existing_solo["pool_id"])
+                else:
+                    _persist_pool_join(existing_solo, existing_solo["clients"][0])
+                    ORCH and ORCH.scheduling.leave_pool(existing_solo["pool_id"], client_key)
+                log.info(f"🧹 {client_key}: releasing solo pool {existing_solo['pool_id']} → joining {best['pool_id']}")
+            best["clients"].append(client_key)
+            best["last_activity"] = time.time()
+            client_pool_map[client_key] = best["pool_id"]
+            _persist_pool_join(best, client_key)
+            n = len(best["clients"])
+            if n > MATCHMAKING["POOL_SIZE"]:
+                best["overflow"] = int(best.get("overflow", 0)) + 1
+                log.info(f"🪑 {client_key}: rescue seat in pool {best['pool_id']} "
+                         f"({n} > {MATCHMAKING['POOL_SIZE']}, waited {_waited_s(client_key):.0f}s)")
+            pool_ac = (best["hardware_sig"][2] if len(best["hardware_sig"]) > 2 else "any")
+            log.info(f"👥 {client_key} → pool {best['pool_id']} ({n}/{MATCHMAKING['POOL_SIZE']}, "
+                     f"backend={hw_sig[0]}, client_ac={hw_sig[2]}, optim={hw_sig[3]}, "
+                     f"pool_ac={pool_ac}, priority=fp32-first)")
+            target = POOL_POLICY.activation_target(
+                pool_size=MATCHMAKING["POOL_SIZE"],
+                overflow_max=MATCHMAKING["POOL_OVERFLOW_MAX"],
+                starved_waiting=_starved_peer_waiting(best),
+                forming_age_s=time.time() - float(best.get("created_at", time.time())),
+                forming_timeout_s=MATCHMAKING["FORMING_TIMEOUT_S"])
+            if n >= target: _activate_pool(best)
+            return best
+
+        if existing_solo is not None:
+            existing_solo["last_activity"] = time.time()
+            return existing_solo
+
+        pool_id = f"p{int(time.time()*1000)}_{secrets.token_hex(3)}"
+        new_pool = {"pool_id": pool_id, "clients": [client_key], "hardware_sig": hw_sig,
+            "status": "forming", "created_at": time.time(), "last_activity": time.time(),
+            "chunk_idx": None, "task_id": None, "target_seed": None, "target_autocast": None,
+            "round": round_state["current_round"], "deltas": {}}
+        pools[pool_id] = new_pool
+        client_pool_map[client_key] = pool_id
+        _persist_pool_created(new_pool)
+        log.info(f"🆕 {client_key} → NEW pool {pool_id} "
+                 f"(backend={hw_sig[0]}, autocast={hw_sig[2]}, optim={hw_sig[3]})")
+        return new_pool
+
+def _build_task_payload(pool: dict, client_key: str) -> dict:
+    metadata = {
+        "taskId": pool["task_id"], "globalStep": global_step,
+        "currentRound": round_state["current_round"],
+        "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
+        "weightFormat": "bf16",
+        "datasetConfig": {"repoId": DATASET_CONFIG["repoId"], "chunkIdx": pool["chunk_idx"],
+            "totalChunks": dataset_info["totalChunks"], "subChunkSize": DATASET_CONFIG["subChunkMB"] * 1024 * 1024,
+            "epoch": data_position["epoch"], "tokensPerSample": DATASET_CONFIG["tokensPerSample"],
+            "tokenBytes": DATASET_CONFIG["tokenBytes"]},
+        "shardConfig": {"shardId": pool["pool_id"], "slot": pool["clients"].index(client_key),
+            "total": len(pool["clients"])},
+        "roundConfig": {"maxHours": round_state["round_duration_hours"],
+            "targetDurationHours": round_state["round_duration_hours"]},
+        "crossCheck": {"enabled": True, "cohortSize": len(pool["clients"]),
+            "cohortPosition": pool["clients"].index(client_key),
+            "targetSeed": pool["target_seed"],
+            "targetLocalSteps": pool.get("target_steps", CROSS_CHECK["TARGET_LOCAL_STEPS"]),
+            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"],
+            "targetAccumSteps": CROSS_CHECK["TARGET_ACCUM_STEPS"],
+            "targetAutocast": pool.get("target_autocast") or CROSS_CHECK["TARGET_AUTOCAST"],
+            "targetOptimizer": pool.get("target_optimizer") or CROSS_CHECK["TARGET_OPTIMIZER"],
+            "harmonizeMode": "strict" if CROSS_CHECK["TARGET_BATCH_SIZE"] > 0 else "per_client_bs",
+            "instruction": ("Train on the assigned shard with EXACTLY: "
+                "seed=targetSeed, micro_steps=targetLocalSteps, "
+                "batch_size=min(your_max_bs, targetBatchSize), autocast=targetAutocast. "
+                "Use accum_steps=targetAccumSteps; report the actual optimizerSteps and accum in "
+                "the submit body. "
+                "If targetOptimizer is set (adamw_fp32/adamw8bit), use that optimizer. "
+                "Report actualOptimizer in submit body.")},
+    }
+    ticket = _ticket_info(client_key, pool["task_id"])
+    if ticket: metadata["ticket"] = ticket
+    hf = _build_hf_weights_metadata("bf16")
+    metadata["weights"] = hf or {"source": "coordinator", "reason": "hf_unavailable_or_step_mismatch"}
+    return metadata
+
+def _stream_task_weights(metadata: dict, fmt: str = "bf16"):
+    metadata_json = json.dumps(metadata).encode('utf-8')
+    metadata_length = struct.pack('<I', len(metadata_json))
+    def gen():
+        yield metadata_length + metadata_json
+        cs = 10_000_000
+        for i in range(0, MODEL_SIZE, cs):
+            chunk = global_weights[i:i + cs].cpu()
+            if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            else: yield chunk.float().numpy().astype(np.float16).tobytes()
+            del chunk
+        for i in range(0, ENG_PARAMS, cs):
+            chunk = global_engram_weights[i:i + cs].cpu()
+            if fmt == "bf16": yield chunk.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            else: yield chunk.float().numpy().astype(np.float16).tobytes()
+            del chunk
+    return gen()
+
+def _maybe_complete_pool(pool: dict) -> bool:
+    if pool["status"] != "training": return False
+    n = len(pool["deltas"])
+    age = time.time() - pool.get("activated_at", time.time())
+    timed_out = age > MATCHMAKING["POOL_TIMEOUT_S"]
+    if n >= len(pool["clients"]):
+        pool["status"] = "completing"; return True
+    if timed_out and n >= 1:
+        pool["status"] = "completing"; return True
+    return False
+
+def _run_pool_cross_check(pool: dict) -> Optional[list]:
+    """MANDATORY cross-check. Pools that can't be verified are DISCARDED."""
+    pool_id = pool["pool_id"]
+    client_paths = list(pool["deltas"].items())
+
+    if pool.get("power") and len(pool["clients"]) == 1:
+        return _run_power_solo_check(pool)
+    # ── Mandatory: need 2+ deltas ──
+    if len(client_paths) < 2:
+        log.warning(f"🚫 Pool {pool_id}: {len(client_paths)} delta(s) — cross-check MANDATORY, DISCARDING all")
+        for _, p in client_paths:
+            try: os.remove(p)
+            except Exception: pass
+        return None
+
+    paths = [p for _, p in client_paths]
+
+    decls = [_SOLO_DECL[k] for k, _ in client_paths if k in _SOLO_DECL]
+    if decls:
+        modules = check_round_modules(decls)
+        _LAST_OBJECTIVE_CHECK["modules"] = modules
+        if modules["problems"]:
+            log.warning("🧩 Pool %s: SOLO module declarations inconsistent — %s",
+                        pool_id, "; ".join(modules["problems"]))
+        if modules["missing"]:
+            log.info("🧩 Pool %s: modules nobody trained: %s", pool_id, modules["missing"])
+
+    pdecls = [_PARADIGM_DECL[k] for k, _ in client_paths if k in _PARADIGM_DECL]
+    if pdecls:
+        paradigms = check_round_paradigms(pdecls)
+        _LAST_OBJECTIVE_CHECK["paradigms"] = paradigms
+        if paradigms["problems"]:
+            log.warning("🧠 Pool %s: training declarations inconsistent — %s",
+                        pool_id, "; ".join(paradigms["problems"]))
+        elif len(paradigms["paradigms"]) == 1:
+            name = next(iter(paradigms["paradigms"]))
+            log.info("🧠 Pool %s: %d peer(s) declared paradigm %s "
+                     "(declaration, not verified: the wire is one flat vector)", pool_id, len(pdecls), name)
+
+    with _cross_check_lock:
+        if not _mem_guard(0.8, f"pool {pool_id} cross-check"):
+            log.error(f"❌ Pool {pool_id}: memory pressure — cross-check MANDATORY, DISCARDING all")
+            for p in paths:
+                try: os.remove(p)
+                except Exception: pass
+            return None
+        kept, weights, flagged, discarded = _cross_check_cohort(paths, MODEL_SIZE)
+
+    for fp in flagged:
+        _flag_byzantine_from_delta(fp, f"cross-check outlier in pool {pool_id}")
+        try: os.remove(fp)
+        except Exception: pass
+    for dp in discarded:
+        try: os.remove(dp)
+        except Exception: pass
+
+    # ── Mandatory: need 2+ survivors ──
+    if len(kept) < 2:
+        log.error(f"❌ Pool {pool_id}: {len(paths)}→{len(kept)} survivors — cross-check FAILED, DISCARDING")
+        for kp in kept:
+            try: os.remove(kp)
+            except Exception: pass
+        return None
+
+    for kp in kept:
+        try:
+            with open(kp, 'rb') as f:
+                ml = struct.unpack('<I', f.read(4))[0]
+                md = json.loads(f.read(ml).decode('utf-8'))
+            nk = md.get("nodeKey", "")
+            uid = _user_id_from_key(nk)
+            if uid:
+                with users_lock:
+                    u = users_db["users"].get(uid)
+                    if u:
+                        u["stats"]["contributions"] = u["stats"].get("contributions", 0) + 1
+                        save_users_db()
+                log.info(f"✅ trust credited to {nk} (pool {pool_id})")
+        except Exception as e: log.error(f"credit failed for {kp}: {e}")
+
+    log.info(f"✅ Pool {pool_id}: {len(paths)}→{len(kept)} survivor(s), cross-check PASSED")
+    return list(zip(kept, weights))
+
+# ============ PUBLIC LOG HELPERS ============
+def _persist_pool_verdicts(pool: dict, survivors) -> None:
+    """Attach the cross-check outcome to each persisted submission."""
+    if ORCH is None: return
+    try:
+        kept_paths = {item[0] for item in (survivors or [])}
+        known = {s.delta_path: s for s in ORCH.submission.load_submissions(pool_id=pool["pool_id"])}
+        for client_key, path in pool.get("deltas", {}).items():
+            sub = known.get(path)
+            if sub is None:
+                continue
+            if path in kept_paths:
+                ORCH.verification.record(sub.submission_id, "accepted", reason="cross_check_passed",
+                                         evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
+            else:
+                ORCH.verification.record(sub.submission_id, "rejected", reason="cross_check_outlier",
+                                         evidence={"pool": pool["pool_id"], "survivors": len(kept_paths)})
+    except Exception as e:
+        log.warning(f"⚠️ verification persist failed: {e}")
+
+def _pub_pool_result(pool: dict, survivors) -> None:
+    """Called right after the cross-check, BEFORE the early merge (merged files lose per-client loss)."""
+    try:
+        _persist_pool_verdicts(pool, survivors)
+        pid = pool["pool_id"]; n_cl = len(pool["clients"]); n_sub = len(pool.get("deltas", {}))
+        if not survivors:
+            PUB.event("pool_discarded", pool=pid, clients=n_cl, submitted=n_sub, power_solo=bool(pool.get("power")))
+            return
+        samples = []
+        for item in survivors:
+            md = _delta_metadata(item[0]) or {}
+            samples.append((md.get("loss"), md.get("tokensProcessed") or md.get("tokens") or 1))
+        PUB.note_pool_losses(round_state["current_round"], pid, samples, global_step)
+        PUB.event("pool_passed", pool=pid, clients=n_cl, submitted=n_sub, survivors=len(survivors),
+                  power_solo=bool(pool.get("power")))
+    except Exception: pass
+
+def _model_digest() -> str:
+    h = hashlib.sha256()
+    for t in (global_weights, global_engram_weights):
+        if t is None: continue
+        view = t.detach().cpu().contiguous().view(torch.uint8).numpy()
+        h.update(memoryview(view))
+    return h.hexdigest()
+
+def _round_roots(rnd: int) -> tuple[str, str, str]:
+    tickets = ORCH.admission.load_all(rnd) if ORCH is not None else {}
+    t_leaves = [digest_of({"ticket": t.ticket_id, "client": t.client_key,
+                           "task": t.task_id, "round": t.round})
+                for t in tickets.values()]
+    subs = ORCH.submission.load_submissions(round_no=rnd) if ORCH is not None else []
+    s_leaves = [digest_of({"id": s.submission_id, "client": s.client_key,
+                           "content": s.content_sha256, "tokens": s.tokens})
+                for s in subs]
+    d_leaves = [digest_of({"content": s.content_sha256, "path": s.delta_path or ""})
+                for s in subs]
+    return merkle_root(t_leaves), merkle_root(s_leaves), merkle_root(d_leaves)
+
+def _round_eval(held) -> Optional[dict]:
+    """Held-out evaluation for a round, or None when nothing was evaluated.
+
+    A configured loss-check service is the first source. Otherwise an
+    ``CROWDGPT_EVAL_URL`` sidecar may return ``{loss, ciLow, ciHigh, windows,
+    manifestSha256, modelSha256, source}``. A round without either stays
+    explicitly unevaluated; it is never filled with a reported training loss.
+    """
+    if held is not None:
+        try:
+            return {"mode": HARDEN["LOSS_CHECK_MODE"], "loss": f"{float(held):.6f}",
+                    "ciLow": None, "ciHigh": None, "windows": None, "source": "loss_check",
+                    "manifestSha256": None, "evaluatedAt": datetime.now(timezone.utc).isoformat()}
+        except (TypeError, ValueError):
+            return None
+    url = os.getenv("CROWDGPT_EVAL_URL", "").strip()
+    if not url:
+        return None
+    try:
+        r = requests.post(url.rstrip("/") + "/eval", json={
+            "round": round_state["current_round"], "globalStep": global_step,
+            "checkpoint": str(LATEST_CHECKPOINT_FILE),
+        }, timeout=float(os.getenv("CROWDGPT_EVAL_TIMEOUT_S", "1800")))
+        if not r.ok:
+            log.warning(f"⚠️ evaluator HTTP {r.status_code}: {r.text[:200]}")
+            return None
+        body = r.json()
+        loss = body.get("loss")
+        if loss is None:
+            return None
+        return {"mode": "heldout", "loss": f"{float(loss):.6f}",
+                "ciLow": body.get("ciLow"), "ciHigh": body.get("ciHigh"),
+                "windows": body.get("windows"),
+                "manifestSha256": body.get("manifestSha256"),
+                "modelSha256": body.get("modelSha256"), "source": "eval_service",
+                "evaluatedAt": datetime.now(timezone.utc).isoformat()}
+    except Exception as exc:
+        log.warning(f"⚠️ evaluator unavailable: {exc}")
+        return None
+
+def _write_nutrition(rec: dict, rnd: int, eval_result: Optional[dict]) -> None:
+    try:
+        subs = ORCH.submission.load_submissions(round_no=rnd) if ORCH is not None else []
+        receipts = ORCH.receipts.all(rnd) if ORCH is not None else []
+        contributors = len({r.get("client_key") for r in receipts if r.get("client_key")})
+        nutrition = {
+            "schema": "ng-nutrition-1",
+            "model": {"repo": HF_REPO_ID, "revision": current_hf_revision,
+                      "globalStep": int(global_step), "baseWeights": rec.get("base_weights"),
+                      "aggregateWeights": rec.get("aggregate_weights")},
+            "round": int(rnd), "leader": rec.get("leader"),
+            "codeVersions": list(rec.get("code_versions") or []),
+            "tokens": {"verified": sum(int(s.tokens) for s in subs),
+                       "reported": int(global_stats.get("totalTokens", 0))},
+            "contributors": contributors,
+            "trainedParameters": sorted({p for t in db["tasks"].values()
+                                         for p in (t.get("trainedParams") or [])}),
+            "evaluation": eval_result or {"status": "unevaluated"},
+            "limitations": [
+                "Reported training loss is not a held-out evaluation.",
+                "A leader signature is not a witness quorum until P6.6 is operated.",
+                "Bulk weights and deltas live outside the signed record.",
+            ],
+            "writtenAt": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp = DATA_DIR / "nutrition.json.tmp"
+        tmp.write_text(json.dumps(nutrition, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, DATA_DIR / "nutrition.json")
+    except Exception as exc:
+        log.warning(f"⚠️ nutrition write failed: {exc}")
+
+def _publish_round_record(rnd: int, success: bool, loss_rejected: bool, n_pools: int,
+                          held=None) -> None:
+    if ORCH is None: return
+    try:
+        view = ORCH.scheduling.load_round(rnd)
+        if view is None: return
+        opened = datetime.fromtimestamp(view.started_at, tz=timezone.utc).isoformat()
+        closed = datetime.now(timezone.utc).isoformat()
+        tickets_root, submissions_root, deltas_root = _round_roots(rnd)
+        prev = None
+        prior = ORCH.publication.all_rounds()
+        if prior: prev = record_hash(prior[-1]["record"])
+        weights_hash = _model_digest()
+        rec = build_round_record(
+            round_no=rnd, opened_at=opened, closed_at=closed,
+            base_weights=digest_of({"model": weights_hash,
+                                    "step": view.global_step - (1 if success else 0)}),
+            aggregate_weights=digest_of({"model": weights_hash,
+                                         "step": view.global_step}),
+            leader=NODE_ID or "node-unknown", witnesses=(),
+            tickets_root=tickets_root, submissions_root=submissions_root,
+            deltas_root=deltas_root, prev_record_hash=prev, eval=_round_eval(held),
+            bytes_down=max(0, CONTROL_PLANE["bytesOut"] - ROUND_BYTES_START["bytesOut"]),
+            bytes_up=max(0, CONTROL_PLANE["bytesIn"] - ROUND_BYTES_START["bytesIn"]),
+            code_versions=("3.2",))
+        rec = sign_record(rec, ORCH.identity, NODE_ID or "node-unknown")
+        ORCH.publication.publish_round(rnd, rec)
+        _write_nutrition(rec, rnd, rec.get("eval"))
+        mirror = os.getenv("CROWDGPT_AUDIT_MIRROR", "").strip()
+        if mirror:
+            try:
+                Path(mirror).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(BASE_DIR / "data" / "public_rounds.jsonl", mirror)
+            except Exception as e:
+                log.warning(f"⚠️ audit mirror failed: {e}")
+        ROUND_BYTES_START.update({k: CONTROL_PLANE[k] for k in ROUND_BYTES_START})
+        log.info(f"🧾 Signed round record {rnd} ({record_hash(rec)[:12]}…)")
+    except Exception as e:
+        log.warning(f"⚠️ signed round record failed: {e}")
+
+def _pub_round_end(rnd: int, success: bool, loss_rejected: bool, n_pools: int) -> None:
+    try:
+        held = loss_ratchet_state.get("lastAcceptedLoss") if HARDEN["LOSS_CHECK_MODE"] != "off" else None
+        row = PUB.end_round(rnd, global_step, bool(success), heldout=held)
+        PUB.event("round_end", round=rnd, step=global_step, pools=n_pools, applied=bool(success),
+                  rolled_back=bool(loss_rejected), loss=row.get("loss"), heldout=held)
+        PUB.event("round_start", round=rnd + 1, step=global_step)
+        _publish_round_record(rnd, success, loss_rejected, n_pools, held=held)
+        PUB.export_static()
+    except Exception: pass
+
+
+def _complete_pool_sync(pool: dict):
+    pool_id = pool["pool_id"]
+    try:
+        _persist_pool_status(pool, "completing")
+        survivors = _run_pool_cross_check(pool)
+        _pub_pool_result(pool, survivors)
+        # read the A3 metadata before taking the pool lock (it touches the delta headers on disk)
+        stats = _pool_delta_stats(survivors) if survivors else {"tokens": 0, "optimizerSteps": None}
+        power_solo = bool(survivors) and pool.get("power") and len(pool["clients"]) == 1
+        # The merge reads and writes several GB; do it before taking pool_lock so
+        # matchmaking, heartbeats and round status are not stalled behind it.
+        merged = None
+        if survivors and not power_solo and len(survivors) > 1:
+            merged = _merge_pool_deltas(pool_id, survivors)
+        with pool_lock:
+            if power_solo:
+                _merge_power_solo(pool, survivors)
+            elif survivors:
+                if len(survivors) > 1:
+                    if merged:
+                        ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                            "deltas": [(merged, 1.0)],
+                                            "target_steps": pool.get("target_steps"), **stats})
+                        log.info(f"📦 Pool {pool_id}: merged {len(survivors)} deltas into 1 "
+                                 f"(tokens={stats['tokens']:,}, optSteps={stats['optimizerSteps'] or 'legacy'})")
+                    else:
+                        log.warning(f"⚠️ Pool {pool_id}: merge failed, keeping {len(survivors)} deltas")
+                        ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                            "deltas": survivors,
+                                            "target_steps": pool.get("target_steps"), **stats})
+                else:
+                    ready_pools.append({"pool_id": pool_id, "chunk_idx": pool["chunk_idx"],
+                                        "deltas": survivors,
+                                        "target_steps": pool.get("target_steps"), **stats})
+            pools.pop(pool_id, None)
+            _persist_pool_removed(pool_id)
+    except Exception as e:
+        log.error(f"❌ Pool {pool_id} completion failed: {e}")
+        with pool_lock: pools.pop(pool_id, None)
+        _persist_pool_removed(pool_id)
+
+def _complete_pool_async(pool: dict): _complete_pool_sync(pool)
+def _spawn_pool_completion(pool: dict):
+    threading.Thread(target=_complete_pool_async, args=(pool,), daemon=True).start()
+
+def _pool_cleanup_tick():
+    """Forming-pool lifecycle.
+
+    Solo-dissolve branches are independent of FORMING_TIMEOUT_S (v2.2 fix).
+    With v2.3 solo-pool re-matching, a client that finds no better pool
+    stays in its solo pool unchanged (no churn). The pool still dissolves
+    at its solo timeout so the client retries with a fresh pool."""
+    now = time.time(); to_spawn = []
+    with pool_lock:
+        for pid, pool in list(pools.items()):
+            if pool["status"] == "forming":
+                age = now - pool.get("created_at", now)
+                alive = [c for c in pool["clients"] if now - active_clients.get(c, 0) < FL_CONFIG["IP_TIMEOUT_S"]]
+                if len(alive) != len(pool["clients"]):
+                    for c in pool["clients"]:
+                        if c not in alive and client_pool_map.get(c) == pid:
+                            client_pool_map.pop(c, None)
+                    pool["clients"] = alive
+                pool_ac = str((pool["hardware_sig"][2]
+                               if len(pool["hardware_sig"]) > 2 else "any") or "any").lower()
+
+                if not alive:
+                    log.info(f"🧹 Dissolving empty forming pool {pid} (ac={pool_ac})")
+                    pools.pop(pid, None)
+                    _persist_pool_removed(pid)
+                    continue
+
+                if len(alive) >= 2:
+                    # NEW: refuse to activate a pool with duplicate actors
+                    # (defence in depth — _matchmake should already prevent this).
+                    seen_ids = set()
+                    has_dup = False
+                    for c in alive:
+                        uid = _user_id_from_key(c)
+                        ip  = _client_ip_for(c)
+                        if uid and ("u", uid) in seen_ids: has_dup = True; break
+                        if ip  and ("i", ip)  in seen_ids: has_dup = True; break
+                        if uid: seen_ids.add(("u", uid))
+                        if ip:  seen_ids.add(("i", ip))
+                    if has_dup:
+                        log.warning(f"🚫 Pool {pid}: duplicate actor among members — dissolving")
+                        for c in alive:
+                            if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                        pools.pop(pid, None)
+                        continue
+                    if age > MATCHMAKING["FORMING_TIMEOUT_S"]:
+                        log.info(f"⏱️ Activating {len(alive)}-client pool {pid} (ac={pool_ac})")
+                        _activate_pool(pool)
+                    continue
+
+                # len(alive) == 1 → solo path (independent of FORMING_TIMEOUT_S)
+                solo_timeout = (MATCHMAKING["BF16_SOLO_DISSOLVE_S"]
+                                if pool_ac == "bf16"
+                                else MATCHMAKING["FP32_SOLO_DISSOLVE_S"])
+                if age > solo_timeout:
+                    log.info(f"🧹 Dissolving solo forming pool {pid} "
+                             f"(ac={pool_ac}, age={age:.0f}s > {solo_timeout}s)")
+                    for c in pool["clients"]:
+                        if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                    pools.pop(pid, None)
+                    _persist_pool_removed(pid)
+
+            elif pool["status"] == "training":
+                age = now - pool.get("activated_at", now)
+                n_deltas = len(pool["deltas"])
+                if age > MATCHMAKING["POOL_TIMEOUT_S"]:
+                    if n_deltas >= 1 and _maybe_complete_pool(pool): to_spawn.append(pool)
+                    else:
+                        log.warning(f"🧹 Timed-out training pool {pid} (age={age:.0f}s, deltas={n_deltas}) — releasing {len(pool['clients'])} client(s)")
+                        for c in pool["clients"]:
+                            if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                        pools.pop(pid, None)
+                        _persist_pool_removed(pid)
+    for p in to_spawn: _spawn_pool_completion(p)
+
+# ============ MODEL WEIGHTS ============
+def initialize_model():
+    global global_weights, global_engram_weights
+    global_weights = build_init_weights()
+    global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
+    wn = flat_norm(global_weights)
+    exp = expected_init_norm(MODEL_CONFIG)
+    log.info(f"🎲 initialized {MODEL_SIZE:,} base + {ENG_PARAMS:,} engram weights (FP32 master), "
+             f"mode={INIT_MODE}, ‖W‖={wn:.2f} (expected ≈{exp:.2f})")
+    if abs(wn - exp) > 0.5:
+        log.warning(f"⚠️ G0 init check failed: ‖W‖={wn:.2f}, expected ≈{exp:.2f} for mode={INIT_MODE}")
+
+def load_global_state():
+    global global_step, global_stats, lora_stats
+    if not GLOBAL_STATE_FILE.exists():
+        log.warning("⚠️ global_state.json not found. Starting fresh."); return
+    try:
+        with open(GLOBAL_STATE_FILE, 'r', encoding='utf-8') as f: state = json.load(f)
+        global_step = state.get("globalStep", 0)
+        if "globalStats" in state:
+            global_stats.clear(); global_stats.update(state["globalStats"])
+            global_stats["lossHistory"] = global_stats.get("lossHistory", [])[-100:]
+        if "loraStats" in state:
+            lora_stats.clear(); lora_stats.update(state["loraStats"])
+        log.info(f"✅ Loaded state → step {global_step}, tokens {global_stats.get('totalTokens', 0):,}")
+    except Exception as e: log.error(f"❌ Failed to parse global_state.json: {e}")
+
+def save_global_state():
+    try:
+        state_data = {"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
+            "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS, "modelConfig": MODEL_CONFIG,
+            "globalStats": global_stats, "loraStats": lora_stats}
+        temp_file = GLOBAL_STATE_FILE.with_suffix('.tmp')
+        with open(temp_file, 'w', encoding='utf-8') as f: json.dump(state_data, f, indent=2)
+        os.replace(temp_file, GLOBAL_STATE_FILE)
+    except Exception as e: log.error(f"❌ Failed to save global_state.json: {e}")
+
+def load_model_weights() -> bool:
+    global global_weights
+    if not LATEST_CHECKPOINT_FILE.exists():
+        log.warning("⚠️ model_latest.bin not found. Weights will be random."); return False
+    try:
+        buf = np.fromfile(LATEST_CHECKPOINT_FILE, dtype=np.float32)
+        if len(buf) == MODEL_SIZE:
+            global_weights = torch.from_numpy(buf.copy()); log.info("✅ Loaded base model weights"); return True
+        log.error(f"❌ model_latest.bin corrupted: expected {MODEL_SIZE}, got {len(buf)}")
+    except Exception as e: log.error(f"❌ Failed to load base model weights: {e}")
+    return False
+
+def load_engram_weights() -> bool:
+    global global_engram_weights
+    if not ENGRAM_CHECKPOINT_FILE.exists():
+        log.warning("⚠️ engram_latest.bin not found. Engram will be random."); return False
+    try:
+        buf = np.fromfile(ENGRAM_CHECKPOINT_FILE, dtype=np.float32)
+        if len(buf) == ENG_PARAMS:
+            global_engram_weights = torch.from_numpy(buf.copy()); log.info("✅ Loaded engram weights"); return True
+        log.error(f"❌ engram_latest.bin corrupted: expected {ENG_PARAMS}, got {len(buf)}")
+    except Exception as e: log.error(f"❌ Failed to load engram weights: {e}")
+    return False
+
+def save_model_weights():
+    try:
+        temp_file = LATEST_CHECKPOINT_FILE.with_suffix('.tmp')
+        with open(temp_file, 'wb') as f:
+            for i in range(0, MODEL_SIZE, 10_000_000):
+                global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+        gc.collect(); _trim_heap(); os.replace(temp_file, LATEST_CHECKPOINT_FILE)
+    except Exception as e: log.error(f"❌ Failed to save base model weights: {e}")
+
+def save_engram_weights():
+    try:
+        temp_file = ENGRAM_CHECKPOINT_FILE.with_suffix('.tmp')
+        with open(temp_file, 'wb') as f:
+            for i in range(0, ENG_PARAMS, 10_000_000):
+                global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+        gc.collect(); _trim_heap(); os.replace(temp_file, ENGRAM_CHECKPOINT_FILE)
+    except Exception as e: log.error(f"❌ Failed to save engram weights: {e}")
+
+def save_latest_checkpoint(): save_global_state(); save_model_weights(); save_engram_weights()
+
+# ============ HUGGINGFACE UPLOAD ============
+last_hf_upload_time = 0
+hf_upload_lock = threading.Lock()
+hf_info_lock = threading.Lock()
+status_upload_lock = threading.Lock()
+current_hf_revision: Optional[str] = None
+hf_revision_global_step: int = -1
+hf_files_info: Dict[str, Dict] = {}
+
+def _hf_resolve_url(revision: str, filename: str) -> str:
+    return f"https://huggingface.co/{HF_REPO_ID}/resolve/{revision}/{filename}"
+def _extract_commit_sha(commit_info) -> Optional[str]:
+    if commit_info is None: return None
+    for attr in ("commit_oid", "oid", "commit_id", "sha"):
+        v = getattr(commit_info, attr, None)
+        if v: return str(v)
+    url = getattr(commit_info, "commit_url", None)
+    if url: return str(url).rstrip("/").split("/")[-1]
+    return None
+def _latest_hf_revision() -> Optional[str]:
+    if not HF_ENABLED: return None
+    try:
+        r = requests.head(f"https://huggingface.co/{HF_REPO_ID}/resolve/main/training_state.json", allow_redirects=False, timeout=15)
+        sha = r.headers.get("x-repo-commit")
+        if sha and len(sha) >= 12: return sha
+        loc = r.headers.get("location", "")
+        for part in loc.split("/"):
+            if len(part) == 40 and all(c in "0123456789abcdef" for c in part): return part
+    except Exception as e: log.warning(f"Could not determine latest HF revision: {e}")
+    return None
+def _get_hf_config_step(revision: Optional[str]) -> Optional[int]:
+    if not revision: return None
+    try:
+        r = requests.get(_hf_resolve_url(revision, "training_state.json"), timeout=20, allow_redirects=True)
+        if r.ok:
+            j = r.json(); gs = j.get("globalStep")
+            if gs is not None: return int(gs)
+    except Exception as e: log.warning(f"Could not read HF training_state.json: {e}")
+    return None
+def _refresh_hf_file_info(revision: Optional[str]) -> Dict[str, Dict]:
+    info = {}
+    if not revision: return info
+    remote_sha = {}
+    try:
+        r = requests.get(f"https://huggingface.co/api/models/{HF_REPO_ID}/tree/{revision}",
+                         params={"recursive": "true"}, timeout=30)
+        if r.ok:
+            for entry in r.json():
+                if entry.get("path") in HF_WEIGHT_FILES:
+                    oid = (entry.get("lfs") or {}).get("oid") or entry.get("oid")
+                    if oid and len(oid) == 64: remote_sha[entry["path"]] = oid.lower()
+    except Exception as e:
+        log.warning(f"Could not read HF LFS hashes: {e}")
+    for fn in HF_WEIGHT_FILES:
+        try:
+            r = requests.head(_hf_resolve_url(revision, fn), timeout=30, allow_redirects=True)
+            if r.ok:
+                size = int(r.headers.get("content-length", 0) or 0)
+                if size > 0:
+                    info[fn] = {"size": size, "etag": r.headers.get("etag"),
+                                "sha256": remote_sha.get(fn)}
+        except Exception as e: log.warning(f"Could not HEAD HF file {fn}: {e}")
+    return info
+def _set_hf_revision(revision: Optional[str], step: int) -> bool:
+    global current_hf_revision, hf_revision_global_step, hf_files_info
+    if not revision: return False
+    info = _refresh_hf_file_info(revision)
+    if len(info) < len(HF_WEIGHT_FILES):
+        log.warning("HF file info incomplete; HF direct downloads disabled"); return False
+    with hf_info_lock: hf_files_info = info
+    current_hf_revision = revision; hf_revision_global_step = int(step)
+    log.info(f"🤗 HF direct weights enabled: revision={revision[:12]} step={hf_revision_global_step}")
+    return True
+def _build_hf_weights_metadata(fmt: str) -> Optional[dict]:
+    if fmt != "bf16" or not HF_ENABLED or not current_hf_revision: return None
+    if hf_revision_global_step != global_step: return None
+    with hf_info_lock: info = dict(hf_files_info)
+    files = {}
+    for role, fn in (("model", "model_bf16.safetensors"), ("engram", "engram_bf16.safetensors")):
+        fi = info.get(fn)
+        if not fi or not fi.get("size"): return None
+        files[role] = {"path": fn, "url": _hf_resolve_url(current_hf_revision, fn),
+                       "size": int(fi["size"]), "dtype": "bf16", "layout": "flat",
+                       "tensorKey": "weights", "sha256": fi.get("sha256")}
+    return {"source": "huggingface", "repo": HF_REPO_ID, "revision": current_hf_revision, "format": "bf16", "files": files}
+
+def upload_to_huggingface(retries: int = 3) -> bool:
+    global last_hf_upload_time
+    if not HF_ENABLED: return False
+    with hf_upload_lock:
+        for attempt in range(1, retries + 1):
+            temp_dir = None
+            try:
+                log.info(f"🤗 Uploading to HF (attempt {attempt}/{retries})")
+                api = HfApi(token=HF_TOKEN)
+                temp_dir = Path(tempfile.mkdtemp(prefix="hf_upload_", dir=str(CHECKPOINT_DIR)))
+                _save_fp32 = _avail_mem_gb() > 8.0 and _free_disk_bytes() > 25 * 1024**3
+                formats = [("model_bf16.safetensors", torch.bfloat16), ("engram_bf16.safetensors", torch.bfloat16)]
+                if _save_fp32: formats.extend([("model_fp32.safetensors", torch.float32), ("engram_fp32.safetensors", torch.float32)])
+                else: log.info("⚠️ Skipping FP32 HF uploads to preserve RAM")
+                for fn, dtype in formats:
+                    src = global_weights if fn.startswith("model_") else global_engram_weights
+                    w = src.cpu().to(dtype)
+                    save_file({"weights": w}, str(temp_dir / fn))
+                    del w; gc.collect(); _trim_heap()
+                config_data = {"architecture": MODEL_CONFIG["architecture"], "vocabSize": MODEL_CONFIG["vocabSize"],
+                    "dim": MODEL_CONFIG["dim"], "nLayers": MODEL_CONFIG["nLayers"],
+                    "nHeads": MODEL_CONFIG["nHeads"], "nKvHeads": MODEL_CONFIG["nKvHeads"],
+                    "headDim": MODEL_CONFIG["headDim"], "maxSeqLen": MODEL_CONFIG["maxSeqLen"],
+                    "mlpHidden": MODEL_CONFIG["mlpHidden"], "weightTying": MODEL_CONFIG["weightTying"],
+                    "globalStep": global_step, "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+                    "uploadedAt": datetime.now(timezone.utc).isoformat()}
+                with open(temp_dir / "training_state.json", 'w', encoding='utf-8') as f: json.dump(config_data, f, indent=2)
+                _audit_jsonl = BASE_DIR / "data" / "public_rounds.jsonl"
+                if _audit_jsonl.exists(): shutil.copy2(_audit_jsonl, temp_dir / "rounds.jsonl")
+                _nutrition = DATA_DIR / "nutrition.json"
+                if _nutrition.exists(): shutil.copy2(_nutrition, temp_dir / "nutrition.json")
+                commit = api.upload_folder(folder_path=str(temp_dir), repo_id=HF_REPO_ID, repo_type="model",
+                    commit_message=f"Update step {global_step} round {round_state['current_round']}")
+                rev = _extract_commit_sha(commit) or _latest_hf_revision()
+                if rev and _set_hf_revision(rev, global_step):
+                    last_hf_upload_time = time.time()
+                    PUB.event("hf_upload", step=global_step)
+                    log.info(f"✅ Uploaded to HF at step {global_step}")
+                    return True
+            except Exception as e:
+                log.error(f"❌ HF upload failed (attempt {attempt}): {e}")
+                if attempt < retries: time.sleep(5 * attempt)
+            finally:
+                if temp_dir is not None and temp_dir.exists():
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+        return False
+
+def sync_huggingface_state():
+    if not HF_ENABLED: return
+    try:
+        api = HfApi(token=HF_TOKEN)
+        files = set(api.list_repo_files(HF_REPO_ID, repo_type="model"))
+        required = HF_WEIGHT_FILES + ["training_state.json"]
+        missing = [f for f in required if f not in files]
+        if missing:
+            log.warning(f"⚠️ Missing HF files: {missing}"); upload_to_huggingface(); return
+        rev = _latest_hf_revision()
+        if not rev: return
+        cfg_step = _get_hf_config_step(rev)
+        if cfg_step is None: return
+        if cfg_step == global_step: _set_hf_revision(rev, global_step)
+        elif cfg_step < global_step and LATEST_CHECKPOINT_FILE.exists(): upload_to_huggingface()
+    except Exception as e: log.error(f"❌ HF sync failed: {e}")
+
+# ============ STATUS ============
+def update_and_save_status(push_hf: bool = True):
+    loss_history = global_stats["lossHistory"]
+    training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
+        if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
+    active_gpus = _active_client_count()
+    total_tokens = global_stats["totalTokens"]
+    with users_lock:
+        total_participants = len(users_db["users"])
+        users_list = [{"uuid": u["uuid"], "username": u["username"],
+            "contributions": u["stats"].get("contributions", 0),
+            "totalTokens": u["stats"].get("totalTokens", 0),
+            "totalSteps": u["stats"].get("totalSteps", 0),
+            "trustScore": compute_trust_score(u["stats"]),
+            "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+    leaderboard_sorted = sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
+    with pool_lock:
+        mm_snapshot = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
+            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
+            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+            "readyPools": len(ready_pools)}
+        mm_snapshot["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+    status_data = {"totalParticipants": total_participants,
+        "totalContributions": lora_stats.get("total_submissions", 0),
+        "activeGpus": active_gpus, "totalTokens": total_tokens,
+        "trainingLossChange": training_loss_change, "globalStep": global_step,
+        "lastLoss": global_stats["lastLoss"],
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+        "currentRound": round_state["current_round"],
+        "hfRevision": current_hf_revision, "hfRevisionStep": hf_revision_global_step,
+        "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
+        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
+            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
+            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+        "matchmaking": mm_snapshot, "byzantineFlagCounts": dict(byzantine_flag_counts)}
+    try:
+        with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
+        with open(BASE_DIR / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+    except Exception as e: log.error(f"❌ Failed to save json files: {e}")
+    PUB.export_static()
+    if not (push_hf and HF_ENABLED): return
+    if not status_upload_lock.acquire(blocking=False): return
+    temp_dir = None
+    try:
+        api = HfApi(token=HF_TOKEN)
+        temp_dir = Path(tempfile.mkdtemp(prefix="hf_status_", dir=str(BASE_DIR)))
+        with open(temp_dir / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
+        with open(temp_dir / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+        def fmt(n):
+            if n >= 1e12: return f"{n/1e12:.1f}T"
+            if n >= 1e9: return f"{n/1e9:.1f}B"
+            if n >= 1e6: return f"{n/1e6:.1f}M"
+            if n >= 1e3: return f"{n/1e3:.1f}K"
+            return str(n)
+        badge_data = {"schemaVersion": 1, "label": "Tokens Processed", "message": fmt(total_tokens), "color": "blue"}
+        with open(temp_dir / "badge_tokens.json", 'w', encoding='utf-8') as f: json.dump(badge_data, f, indent=2)
+        operations = [
+            CommitOperationAdd(path_in_repo="status.json", path_or_fileobj=str(temp_dir / "status.json")),
+            CommitOperationAdd(path_in_repo="leaderboard.json", path_or_fileobj=str(temp_dir / "leaderboard.json")),
+            CommitOperationAdd(path_in_repo="badge_tokens.json", path_or_fileobj=str(temp_dir / "badge_tokens.json")),
+        ]
+        operations += PUB.hf_operations(temp_dir, CommitOperationAdd)
+        api.create_commit(repo_id=HF_REPO_ID, repo_type="model", operations=operations,
+            commit_message=f"chore: update stats ({badge_data['message']} tokens)")
+        log.info("✅ Uploaded status/leaderboard/badge to HF")
+    except Exception as e: log.error(f"❌ HF status upload failed: {e}")
+    finally:
+        if temp_dir is not None and temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
+        status_upload_lock.release()
+
+def hf_status_loop():
+    if not HF_ENABLED: return
+    time.sleep(60)
+    while True:
+        try: update_and_save_status(push_hf=True)
+        except Exception as e: log.error(f"❌ hf_status_loop error: {e}")
+        time.sleep(300)
+
+def emergency_save():
+    # Registered from startup() only: an import (tests, tools) must never overwrite real state with defaults.
+    log.info("🛑 Shutting down, saving final state...")
+    try: save_global_state(); save_model_weights(); save_engram_weights(); save_users_db(); save_dataset_state()
+    except Exception as e: log.error(f"emergency_save: {e}")
+    try: update_and_save_status(push_hf=False)
+    except Exception: pass
+
+def _server_lr(step: int) -> float:
+    base = FL_CONFIG["SERVER_LR"]
+    floor = FL_CONFIG.get("MIN_LR_MULT", 0.05)
+    total = FL_CONFIG.get("LR_DECAY_STEPS", 50_000)
+    if total <= 0: return base
+    progress = min(1.0, max(0.0, step / total))
+    mult = floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base * mult
+
+def compute_max_allowed_norm(local_steps, rank=None):
+    steps = max(1, int(local_steps or 1))
+    base = FL_CONFIG["DELTA_NORM_BASE"] * math.sqrt(steps / 100.0)
+    rank_factor = np.sqrt(rank / LORA_CONFIG["FULL_RANK"]) if rank and rank < LORA_CONFIG["FULL_RANK"] else 1.0
+    return base * rank_factor
+
+def _link_latest(src, dst) -> bool:
+    """dst becomes a hard link to src (atomic replace). Saves one full copy (4 GB) per step."""
+    tmp = Path(str(dst) + ".lnk")
+    try:
+        try: tmp.unlink()
+        except FileNotFoundError: pass
+        os.link(src, tmp); os.replace(tmp, dst)
+        return True
+    except Exception:
+        try: tmp.unlink()
+        except Exception: pass
+        return False
+
+def handle_checkpoints():
+    try:
+        # Step files may be hard links of *_latest.bin; writing them in place would truncate the
+        # only good checkpoint, so write a new file and rename it over the old name.
+        fp = CHECKPOINT_DIR / f"model_step_{global_step}.bin"
+        with open(fp.with_suffix('.bin.tmp'), 'wb') as f:
+            for i in range(0, MODEL_SIZE, 10_000_000):
+                global_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+        os.replace(fp.with_suffix('.bin.tmp'), fp)
+        fp_eng = CHECKPOINT_DIR / f"engram_step_{global_step}.bin"
+        with open(fp_eng.with_suffix('.bin.tmp'), 'wb') as f:
+            for i in range(0, ENG_PARAMS, 10_000_000):
+                global_engram_weights[i:i+10_000_000].cpu().float().numpy().tofile(f)
+        os.replace(fp_eng.with_suffix('.bin.tmp'), fp_eng)
+        gc.collect(); _trim_heap()
+        if not (_link_latest(fp, LATEST_CHECKPOINT_FILE) and _link_latest(fp_eng, ENGRAM_CHECKPOINT_FILE)):
+            save_model_weights(); save_engram_weights()      # filesystem without hard links: old behaviour
+        with open(CHECKPOINT_DIR / f"model_step_{global_step}.json", 'w', encoding='utf-8') as f:
+            json.dump({"globalStep": global_step, "savedAt": datetime.now(timezone.utc).isoformat(),
+                       "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS}, f, indent=2)
+        files = sorted([f for f in CHECKPOINT_DIR.iterdir() if f.name.startswith("model_step_") and f.suffix == ".bin"],
+                       key=lambda f: int(f.stem.split("_")[2]))
+        while len(files) > FL_CONFIG["MAX_CHECKPOINTS"]:
+            old = files.pop(0); old.unlink()
+            old_eng = CHECKPOINT_DIR / old.name.replace("model_", "engram_")
+            if old_eng.exists(): old_eng.unlink()
+            meta = CHECKPOINT_DIR / f"{old.stem}.json"
+            if meta.exists(): meta.unlink()
+    except Exception as e: log.error(f"❌ checkpoint: {e}")
+
+# ============ LOSS RATCHET ============
+LOSS_STATE_FILE = CHECKPOINT_DIR / "loss_ratchet.json"
+CANDIDATE_MODEL_FILE = CHECKPOINT_DIR / "candidate_model_bf16.bin"
+CANDIDATE_ENGRAM_FILE = CHECKPOINT_DIR / "candidate_engram_bf16.bin"
+loss_ratchet_state = {"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}
+_candidate_token: Optional[str] = None
+
+def _load_loss_state():
+    try:
+        if LOSS_STATE_FILE.exists():
+            with open(LOSS_STATE_FILE, "r", encoding="utf-8") as f: loss_ratchet_state.update(json.load(f))
+    except Exception as e: log.error(f"❌ loss_ratchet.json unreadable: {e}")
+def _save_loss_state():
+    try:
+        loss_ratchet_state["history"] = loss_ratchet_state["history"][-200:]
+        tmp = LOSS_STATE_FILE.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(loss_ratchet_state, f, indent=2)
+        os.replace(tmp, LOSS_STATE_FILE)
+    except Exception as e: log.error(f"❌ loss_ratchet save failed: {e}")
+def _write_bf16(path, src, n, piece=10_000_000) -> str:
+    h = hashlib.sha256()
+    with open(path, "wb") as f:
+        for i in range(0, n, piece):
+            b = src[i:i + piece].cpu().float().to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+            f.write(b); h.update(b)
+    return h.hexdigest()
+def _stage_candidate() -> dict:
+    global _candidate_token
+    with shard_lock:
+        m_sha = _write_bf16(CANDIDATE_MODEL_FILE, global_weights, MODEL_SIZE)
+        e_sha = _write_bf16(CANDIDATE_ENGRAM_FILE, global_engram_weights, ENG_PARAMS)
+    _candidate_token = secrets.token_urlsafe(24)
+    base = HARDEN["PUBLIC_URL"]
+    return {"modelUrl": f"{base}/api/admin/candidate/model?token={_candidate_token}",
+            "engramUrl": f"{base}/api/admin/candidate/engram?token={_candidate_token}",
+            "format": "bf16", "modelSize": MODEL_SIZE, "engramParams": ENG_PARAMS,
+            "modelSha256": m_sha, "engramSha256": e_sha}
+def _clear_candidate():
+    global _candidate_token
+    _candidate_token = None
+    for p in (CANDIDATE_MODEL_FILE, CANDIDATE_ENGRAM_FILE):
+        try: p.unlink(missing_ok=True)
+        except Exception: pass
+def _query_evaluator(step: int, cand: dict) -> Optional[float]:
+    if not HARDEN["LOSS_CHECK_URL"]:
+        log.warning("⚠️ LOSS_CHECK_MODE on but URL empty"); return None
+    headers = {"Content-Type": "application/json"}
+    if HARDEN["LOSS_CHECK_TOKEN"]: headers["Authorization"] = f"Bearer {HARDEN['LOSS_CHECK_TOKEN']}"
+    payload = {"step": step, "round": round_state["current_round"],
+               "previousAcceptedLoss": loss_ratchet_state.get("lastAcceptedLoss"), "candidate": cand}
+    try:
+        r = requests.post(HARDEN["LOSS_CHECK_URL"], json=payload, headers=headers, timeout=HARDEN["LOSS_TIMEOUT_S"])
+        r.raise_for_status()
+        loss = float(r.json()["loss"])
+        return loss if math.isfinite(loss) else float("nan")
+    except Exception as e: log.error(f"❌ Evaluator failed: {e}"); return None
+def _ensure_rollback_point():
+    ok = (LATEST_CHECKPOINT_FILE.exists() and ENGRAM_CHECKPOINT_FILE.exists()
+          and LATEST_CHECKPOINT_FILE.stat().st_size == MODEL_SIZE * 4
+          and ENGRAM_CHECKPOINT_FILE.stat().st_size == ENG_PARAMS * 4)
+    if not ok:
+        log.info("💾 Writing pre-round rollback point"); save_model_weights(); save_engram_weights()
+def _finish_with_loss_check(step_before: int) -> bool:
+    global global_step
+    mode = HARDEN["LOSS_CHECK_MODE"]; step = global_step
+    verdict, reason, loss = "accept", "", None
+    try:
+        cand = _stage_candidate()
+        loss = _query_evaluator(step, cand)
+    except Exception as e: log.error(f"❌ Staging failed: {e}"); loss = None
+    finally: _clear_candidate()
+    last = loss_ratchet_state.get("lastAcceptedLoss")
+    if loss is None:
+        if HARDEN["LOSS_FAIL_OPEN"]: reason = "evaluator unavailable (fail-open)"
+        else: verdict, reason = "reject", "evaluator unavailable (fail-closed)"
+    elif not math.isfinite(loss): verdict, reason = "reject", "non-finite held-out loss"
+    elif last is None: reason = f"first measurement, loss={loss:.5f}"
+    else:
+        d = loss - float(last)
+        if d <= HARDEN["LOSS_TOLERANCE"]: reason = f"delta={d:+.5f} <= tol={HARDEN['LOSS_TOLERANCE']:.5f}"
+        else: verdict, reason = "reject", f"delta={d:+.5f} > tol={HARDEN['LOSS_TOLERANCE']:.5f}"
+    loss_ratchet_state["history"].append({"step": step, "loss": loss, "verdict": verdict, "mode": mode,
+                                          "reason": reason, "at": datetime.now(timezone.utc).isoformat()})
+    if verdict == "reject" and mode == "enforce":
+        PUB.event("loss_ratchet_reject", step=step, loss=loss, reason=reason)
+        log.warning(f"🛑 LOSS RATCHET: step {step} REJECTED; rolling back to {step_before}")
+        with shard_lock:
+            if not (load_model_weights() and load_engram_weights()):
+                log.error("🚨 LOSS RATCHET: rollback reload FAILED; in-memory weights still contain the rejected round")
+            with stats_lock: global_step = step_before
+        _save_loss_state(); return False
+    if verdict == "reject": log.warning(f"🟡 LOSS RATCHET: would reject ({reason})")
+    else: log.info(f"🟢 LOSS RATCHET: accepted ({reason})")
+    if loss is not None and math.isfinite(loss) and verdict == "accept":
+        loss_ratchet_state["lastAcceptedLoss"] = loss; loss_ratchet_state["lastAcceptedStep"] = step
+    _save_loss_state(); handle_checkpoints(); return True
+
+# ============ CHUNKED UPLOAD STATE ============
+_active_uploads: Dict[str, dict] = {}
+uploads_lock = threading.RLock()
+
+def _valid_upload_id(uid) -> bool:
+    if not isinstance(uid, str) or len(uid) != 32: return False
+    return all(c in "0123456789abcdef" for c in uid.lower())
+def _cleanup_expired_uploads():
+    now = time.time()
+    with uploads_lock:
+        for uid, up in list(_active_uploads.items()):
+            if up.get("status") == "finalizing": continue
+            if now - up.get("last_activity", up.get("created", 0)) > UPLOAD_TTL_SECONDS:
+                try: shutil.rmtree(up["dir"], ignore_errors=True)
+                except Exception: pass
+                del _active_uploads[uid]
+    try:
+        for p in UPLOAD_DIR.iterdir():
+            if p.is_dir():
+                if now - p.stat().st_mtime > UPLOAD_TTL_SECONDS: shutil.rmtree(p, ignore_errors=True)
+            else:
+                if now - p.stat().st_mtime > UPLOAD_TTL_SECONDS: p.unlink(missing_ok=True)
+    except Exception: pass
+
+# ============ BACKGROUND THREADS ============
+def _dir_size(p) -> int:
+    total = 0; seen = set()
+    try:
+        for root, _d, files in os.walk(str(p)):
+            for fn in files:
+                try:
+                    st = os.lstat(os.path.join(root, fn))
+                    if (st.st_dev, st.st_ino) in seen: continue      # hard links counted once
+                    seen.add((st.st_dev, st.st_ino)); total += st.st_size
+                except OSError: pass
+    except Exception: pass
+    return total
+
+def _disk_report() -> dict:
+    gb = lambda n: round(n / 1024**3, 2)
+    try: du = shutil.disk_usage(str(CHECKPOINT_DIR)); free, tot = du.free, du.total
+    except Exception: free = tot = 0
+    parts = {"pending_deltas": _dir_size(DELTA_TEMP_DIR), "pending_uploads": _dir_size(UPLOAD_DIR),
+             "work_tmp": _dir_size(WORK_TMP), "checkpoints": _dir_size(CHECKPOINT_DIR) - _dir_size(DELTA_TEMP_DIR),
+             "hf_cache": _dir_size(CHECKPOINT_DIR / "hf_cache")}
+    with uploads_lock: n_up = len(_active_uploads)
+    with pool_lock:
+        n_pd = sum(len(p.get("deltas", {})) for p in pools.values()); n_rp = sum(len(e.get("deltas", [])) for e in ready_pools)
+    return {"freeGB": gb(free), "totalGB": gb(tot), **{k + "GB": gb(v) for k, v in parts.items()},
+            "baseDirTotalGB": gb(_dir_size(BASE_DIR)), "openUploads": n_up, "deltasInPools": n_pd, "deltasReady": n_rp,
+            "limits": {"maxOpenUploads": HARDEN["MAX_OPEN_UPLOADS"], "maxCheckpoints": FL_CONFIG["MAX_CHECKPOINTS"],
+                       "minFreeUploadGB": gb(HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]), "minFreeTaskGB": gb(HARDEN["MIN_FREE_DISK_TASK_BYTES"])}}
+
+_last_disk_warn = {"t": 0.0}
+def _sweep_orphans():
+    # Never sweep while an aggregation is in flight. The watchdog captures
+    # ready_pools into a local `ready` list and immediately clears
+    # ready_pools; between that moment and the aggregator's last os.remove(),
+    # the only reference to those merged_*.bin files is the aggregator's
+    # local list — which this sweep cannot see. Skipping one 60s tick is
+    # harmless; the next sweep catches real orphans.
+    if round_state.get("is_aggregating", False):
+        return
+    now = time.time()
+    with pool_lock:
+        live = set()
+        for p in pools.values():
+            live.update(str(x) for x in p.get("deltas", {}).values())
+        for e in ready_pools:
+            for item in e.get("deltas", []):
+                live.add(str(item[0]))
+    n = 0
+    for pat in ("merged_*.bin", "tmp_*.bin"):
+        for f in DELTA_TEMP_DIR.glob(pat):
+            try:
+                # 1h → 24h. A legit round can run 4h; a merged file from
+                # 2 hours ago is not orphaned, it's a pending round result.
+                if str(f) not in live and now - f.stat().st_mtime > 24 * 3600:
+                    f.unlink(); n += 1
+            except Exception:
+                pass
+    try:
+        for f in WORK_TMP.iterdir():
+            try:
+                if f.is_file() and now - f.stat().st_mtime > 3 * 3600:
+                    f.unlink(); n += 1
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if n:
+        log.info(f"🧹 swept {n} orphaned temp/merge file(s)")
+    if _free_disk_bytes() < 1.5 * HARDEN["MIN_FREE_DISK_TASK_BYTES"] and now - _last_disk_warn["t"] > 600:
+        _last_disk_warn["t"] = now
+        log.warning(f"💾 LOW DISK: {_disk_report()}")
+
+def cleanup_loop():
+    while True:
+        time.sleep(FL_CONFIG["CLEANUP_INTERVAL_S"])
+        try:
+            _cleanup_tick()
+        except Exception:
+            # One bad pass (a file or dict entry vanishing mid-scan) must not stop
+            # cleanup for the life of the process.
+            log.exception("cleanup loop error; retrying next interval")
+
+def _cleanup_tick():
+    now = time.time(); now_ms = int(now * 1000)
+    # prune auth rate-limit buckets so memory stays bounded
+    with _auth_rate_lock:
+        for bucket in (_register_attempts, _login_attempts):
+            for k in list(bucket.keys()):
+                bucket[k] = [t for t in bucket[k] if now - t < 3600]
+                if not bucket[k]:
+                    del bucket[k]
+    for key in list(active_clients.keys()):
+        if now - active_clients[key] > FL_CONFIG["IP_TIMEOUT_S"]: del active_clients[key]
+    for key in list(_WAITERS.keys()):
+        if key not in active_clients: _WAITERS.pop(key, None)
+    for k in list(client_hardware.keys()):
+        hw_ls = client_hardware[k].get("last_seen", 0) if isinstance(client_hardware[k], dict) else 0
+        if now - hw_ls > 24 * 3600: del client_hardware[k]
+    for k in list(client_last_submit.keys()):
+        if now - client_last_submit[k] > 24 * 3600: del client_last_submit[k]
+    for sn in list(blacklisted_subnets.keys()):
+        if now > blacklisted_subnets[sn]: del blacklisted_subnets[sn]
+    for k in list(banned_client_keys.keys()):
+        if banned_client_keys[k] and banned_client_keys[k] < now: del banned_client_keys[k]
+    for k, ban in list(banned_users.items()):
+        if ban.get("until") and ban["until"] < now: banned_users.pop(k, None)
+    task_timeout_ms = 72 * 60 * 60 * 1000
+    expired_tasks = [tid for tid, meta in list(db["tasks"].items()) if now_ms - meta.get("createdAt", now_ms) > task_timeout_ms]
+    for tid in expired_tasks: db["tasks"].pop(tid, None)
+    stale_shards = [sid for sid, meta in list(db["shardMeta"].items()) if now_ms - meta.get("createdAt", 0) > FL_CONFIG["SHARD_TIMEOUT_S"] * 1000]
+    for sid in stale_shards:
+        db["shardMeta"].pop(sid, None); db["pendingSubmissions"].pop(sid, None)
+    for f in DELTA_TEMP_DIR.glob("delta_*.bin"):
+        try:
+            if time.time() - f.stat().st_mtime > 18000: f.unlink()
+        except FileNotFoundError:
+            pass  # removed by aggregation between glob and stat
+    _cleanup_expired_uploads()
+    try: _sweep_orphans()
+    except Exception as e: log.error(f"orphan sweep error: {e}")
+    try: _pool_cleanup_tick()
+    except Exception as e: log.error(f"pool cleanup error: {e}")
+    if expired_tasks or stale_shards:
+        log.info(f"🧹 GC: cleaned {len(expired_tasks)} tasks + {len(stale_shards)} shards")
+    gc.collect(); _trim_heap()
+
+def _bg_hf_upload_and_status():
+    if not _mem_guard(8.0, "HF weights upload"):
+        log.warning("⚠️ Skipping HF weights upload — memory pressure.")
+        return
+    try:
+        if upload_to_huggingface(retries=3): log.info("✅ HF weights synced (bg)")
+        else: log.warning("❌ HF sync failed (bg)")
+    except Exception as e: log.error(f"❌ BG HF upload error: {e}")
+    try: update_and_save_status(push_hf=True)
+    except Exception as e: log.error(f"❌ BG status update error: {e}")
+
+def round_watchdog():
+    while True:
+        try:
+            time.sleep(30)
+            should_end_round = False
+            current_round_ending = round_state["current_round"]
+            with shard_lock:
+                round_elapsed_hours = (time.time() - round_state["round_start_time"]) / 3600
+                force_end_at = round_state.get("force_end_at")
+                force_due = force_end_at is not None and time.time() >= force_end_at
+                if round_elapsed_hours >= round_state["round_duration_hours"] * ROUND_CONFIG["ULTIMATUM_THRESHOLD"]:
+                    for client_key, client_data in list(round_state["participating_clients"].items()):
+                        if not client_data["submitted"] and not client_data.get("ultimatum_sent"):
+                            last_seen = active_clients.get(client_key, 0)
+                            if time.time() - last_seen < FL_CONFIG["IP_TIMEOUT_S"]: continue
+                            client_data["ultimatum_sent"] = True
+                            client_data["ultimatum_time"] = time.time()
+                for client_key in list(round_state["participating_clients"].keys()):
+                    client_data = round_state["participating_clients"][client_key]
+                    if client_data["submitted"] and client_data.get("ultimatum_sent"):
+                        client_data["ultimatum_sent"] = False; continue
+                    if client_data.get("ultimatum_sent"):
+                        if (time.time() - client_data.get("ultimatum_time", 0)) / 60 > ROUND_CONFIG["ULTIMATUM_TIMEOUT_MIN"]:
+                            del round_state["participating_clients"][client_key]
+                if not round_state["is_aggregating"]:
+                    if (round_elapsed_hours >= round_state["round_duration_hours"] or force_due):
+                        should_end_round = True
+                        round_state["is_aggregating"] = True
+                        if force_due:
+                            round_state["force_end_at"] = None
+                            log.warning(f"⏱️ Admin-forced end of round {current_round_ending}")
+                        log.info(f"⏰ Round {current_round_ending} ended ({round_elapsed_hours:.2f}h)")
+            if should_end_round:
+                try:
+                    to_force = []
+                    with pool_lock:
+                        for pool in pools.values():
+                            if pool["status"] == "training" and len(pool["deltas"]) >= 1:
+                                pool["status"] = "completing"; to_force.append(pool)
+                        for pid in list(pools.keys()):
+                            pool = pools[pid]
+                            should_drop = (pool["status"] == "forming" or (pool["status"] == "training" and len(pool["deltas"]) == 0))
+                            if should_drop:
+                                for p in pool.get("deltas", {}).values():
+                                    try: os.remove(p)
+                                    except Exception: pass
+                                for c in pool["clients"]:
+                                    if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                                pools.pop(pid, None)
+                    for p in to_force:
+                        log.info(f"⏱️ Force-completing pool {p['pool_id']} ({len(p['deltas'])}/{len(p['clients'])} deltas)")
+                        _complete_pool_sync(p)
+                    with pool_lock:
+                        ready = list(ready_pools); ready_pools.clear()
+                    success = False; loss_rejected = False
+                    if ready:
+                        step_before = global_step
+                        if HARDEN["LOSS_CHECK_MODE"] == "enforce": _ensure_rollback_point()
+                        apply_round_aggregation(ready)
+                        success = global_step > step_before
+                        if not success: log.warning("⚠️ Aggregation was a no-op; chunk will NOT advance")
+                        elif HARDEN["LOSS_CHECK_MODE"] != "off":
+                            if not _finish_with_loss_check(step_before):
+                                loss_rejected = True; success = False
+                    else: log.warning("⚠️ Round ended with no completed pools")
+                    ended_round_started_at = round_state["round_start_time"]
+                    with shard_lock:
+                        if success or loss_rejected:
+                            current_data_shard["consumed"] = True
+                            if data_position.get("permutation"):
+                                data_position["consumed_through_pos"] = data_position["permutationPos"] - 1
+                                log.info(f"✅ Pools consumed through pos {data_position['consumed_through_pos']}")
+                        round_state["current_round"] += 1
+                        round_state["round_start_time"] = time.time()
+                        round_state["participating_clients"] = {}
+                        round_state["aggregations_this_round"] = 0
+                        round_state["last_aggregation_time"] = time.time()
+                        round_state["is_aggregating"] = False
+                        round_state["force_end_at"] = None
+                    if ORCH is not None:
+                        try: ORCH.scheduling.save_round(current_round_ending, state="closed",
+                                                        started_at=ended_round_started_at,
+                                                        duration_hours=round_state["round_duration_hours"],
+                                                        last_aggregation_at=round_state["last_aggregation_time"],
+                                                        force_end_at=None, global_step=global_step,
+                                                        participating=dict(round_state["participating_clients"]))
+                        except Exception as e: log.warning(f"⚠️ close-round persist failed: {e}")
+                    _persist_round_state()
+                    if success or loss_rejected: save_dataset_state()
+                    _pub_round_end(current_round_ending, success, loss_rejected, len(ready))
+                    log.info(f"🚀 Round {round_state['current_round']} started (step {global_step})")
+                    try: update_and_save_status(push_hf=False)
+                    except Exception as e: log.error(f"❌ Status write error: {e}")
+                    if HF_ENABLED and not loss_rejected:
+                        threading.Thread(target=_bg_hf_upload_and_status, daemon=True).start()
+                except Exception as agg_err:
+                    log.error(f"❌ Aggregation Failed: {agg_err}")
+                    import traceback; traceback.print_exc()
+                    with shard_lock:
+                        round_state["is_aggregating"] = False
+                        round_state["force_end_at"] = None
+                        round_state["current_round"] += 1
+                        round_state["round_start_time"] = time.time()
+                        round_state["participating_clients"] = {}
+                        _persist_round_state()
+        except Exception as e:
+            log.error(f"❌ round_watchdog error: {e}")
+            import traceback; traceback.print_exc()
+            time.sleep(10)
+
+threading.Thread(target=cleanup_loop, daemon=True).start()
+threading.Thread(target=round_watchdog, daemon=True).start()
+threading.Thread(target=hf_status_loop, daemon=True).start()
+
+# ============ SUBMISSION PROCESSING ============
+def process_decompressed_payload(dec_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
+    _ticket_reason = _ticket_rejection(client_key,
+        task_id=((init_meta or {}).get("taskId")),
+        ticket_id=((init_meta or {}).get("ticketId")))
+    if _ticket_reason in ("ticket_expired", "ticket_mismatch", "ticket_task_mismatch",
+                          "ticket_consumed", "base_weights_changed"):
+        log.warning(f"🚫 {client_key}: ticket rejected ({_ticket_reason})")
+        raise HTTPException(status_code=403, detail={"reason": _ticket_reason})
+    _receipt_reason = _check_receipt(client_key, init_meta)
+    if _receipt_reason:
+        log.warning(f"🚫 {client_key}: receipt rejected ({_receipt_reason})")
+        raise HTTPException(status_code=403, detail={"reason": _receipt_reason})
+    temp_delta_path = None; final_delta_path = None
+    try:
+        with open(dec_path, 'rb') as dec_f:
+            payload_len_bytes = dec_f.read(4)
+            if len(payload_len_bytes) < 4: raise HTTPException(status_code=400, detail="Invalid payload")
+            payload_len = struct.unpack('<I', payload_len_bytes)[0]
+            payload_bytes = dec_f.read(payload_len)
+            if len(payload_bytes) < payload_len: raise HTTPException(status_code=400, detail="Incomplete JSON")
+            body = json.loads(payload_bytes.decode('utf-8'))
+            if init_meta:
+                for k in ("taskId", "weightFormat", "hasEngram", "engramSparseCount"):
+                    if k in init_meta and body.get(k) != init_meta.get(k):
+                        raise HTTPException(status_code=400, detail=f"Init mismatch: {k}")
+            _q = _check_submission_quota(client_key, client_ip)
+            if _q:
+                log.warning(f"🚫 {client_key} over quota ({_q}); delta discarded")
+                return _duplicate_response(_q)
+            fmt = body.get("weightFormat", "bf16")
+            if fmt not in ("bf16", "fp16", "fp8", "fp32"):
+                raise HTTPException(status_code=400, detail=f"Unsupported format: {fmt}")
+            has_engram = bool(body.get("hasEngram", False))
+            try: engram_sparse_count = int(body.get("engramSparseCount", 0) or 0)
+            except Exception: engram_sparse_count = 0
+            if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS:
+                raise HTTPException(status_code=400, detail="Invalid engramSparseCount")
+            bpp = _bytes_per_param(fmt)
+            delta_codec = str(body.get("deltaCodec") or "off")
+            base_codec = str(body.get("baseCodec") or "dense")
+            if delta_codec not in ("off", "sparse") or base_codec not in ("dense", "sparse"):
+                # Rejected before any norm check so an unreadable codec is never mistaken for a huge delta.
+                raise HTTPException(status_code=400, detail=f"Unsupported delta codec: {delta_codec}/{base_codec}")
+            sparse_idx = sparse_vals = None
+            if base_codec == "sparse":
+                # The client sends top-k entries (crowd_sparse SPK1). Expand them to the dense bf16
+                # layout here so the norm checks, normalisation and merge see one format.
+                if fmt != "bf16":
+                    raise HTTPException(status_code=400, detail="Sparse deltas must be bf16")
+                try: base_bytes = int(body.get("baseBytes") or 0)
+                except (TypeError, ValueError): base_bytes = 0
+                if base_bytes < 12 or base_bytes > 12 + MODEL_SIZE * 6:
+                    raise HTTPException(status_code=400, detail="Invalid baseBytes")
+                try: sparse_idx, sparse_vals = _parse_sparse_block(bytes(read_exact(dec_f, base_bytes)), MODEL_SIZE)
+                except ValueError as e: raise HTTPException(status_code=400, detail=f"Invalid sparse delta: {e}")
+                if sparse_idx.numel() and int(sparse_idx.max()) >= MODEL_SIZE:
+                    raise HTTPException(status_code=400, detail="Sparse index out of range")
+                sparse_idx, order = torch.sort(sparse_idx)
+                sparse_vals = sparse_vals[order]
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".delta") as tdf:
+                temp_delta_path = tdf.name
+            norm_sq = 0.0; offset = 0; has_nan_inf = False
+            with open(temp_delta_path, 'wb') as td:
+                while offset < MODEL_SIZE:
+                    read_params = min(10_000_000, MODEL_SIZE - offset)
+                    if sparse_idx is not None:
+                        lo, hi = torch.searchsorted(sparse_idx, torch.tensor([offset, offset + read_params])).tolist()
+                        dense = torch.zeros(read_params, dtype=torch.float32)
+                        dense.index_add_(0, sparse_idx[lo:hi] - offset, sparse_vals[lo:hi])
+                        chunk_bytes = _encode_float32_to_bf16_bytes(dense); del dense
+                    else:
+                        chunk_bytes = dec_f.read(read_params * bpp)
+                    if not chunk_bytes or len(chunk_bytes) < read_params * bpp:
+                        raise HTTPException(status_code=400, detail="Incomplete base delta payload")
+                    td.write(chunk_bytes)
+                    chunk_t = _decode_delta_chunk(bytearray(chunk_bytes), fmt)
+                    if torch.isnan(chunk_t).any() or torch.isinf(chunk_t).any():
+                        has_nan_inf = True; break
+                    norm_sq += torch.sum(chunk_t * chunk_t).item()
+                    offset += read_params; del chunk_t
+            if has_nan_inf:
+                ban_subnet(client_ip, "submitted NaN/Inf delta")
+                raise HTTPException(status_code=400, detail="Invalid delta (NaN/Inf)")
+            delta_norm = math.sqrt(norm_sq)
+            engram_indices = None; engram_values = None
+            if has_engram and engram_sparse_count > 0:
+                idx_bytes_len = engram_sparse_count * 4
+                val_bytes_len = engram_sparse_count * MODEL_CONFIG["dim"] * bpp
+                idx_bytes = read_exact(dec_f, idx_bytes_len)
+                val_bytes = read_exact(dec_f, val_bytes_len)
+                if len(idx_bytes) < idx_bytes_len or len(val_bytes) < val_bytes_len:
+                    raise HTTPException(status_code=400, detail="Incomplete engram payload")
+                engram_indices = np.frombuffer(bytearray(idx_bytes), dtype=np.uint32)
+                if np.any(engram_indices >= ENG_NUM_BUCKETS):
+                    raise HTTPException(status_code=400, detail="Invalid engram index")
+                val_buf = bytearray(val_bytes)
+                if fmt == "fp16": engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.float16).to(torch.bfloat16)
+                elif fmt == "fp32": engram_values = torch.frombuffer(val_buf, dtype=torch.float32).to(torch.bfloat16)
+                elif fmt == "fp8": engram_values = torch.frombuffer(val_buf, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.bfloat16)
+                else: engram_values = torch.frombuffer(val_buf, dtype=torch.uint16).view(torch.bfloat16)
+                engram_values = engram_values.reshape(-1, MODEL_CONFIG["dim"]).contiguous()
+                del val_buf
+                if len(np.unique(engram_indices)) != len(engram_indices):
+                    raise HTTPException(status_code=400, detail="Duplicate engram indices")
+                _ev32 = engram_values.float()
+                if not bool(torch.isfinite(_ev32).all()):
+                    ban_subnet(client_ip, "NaN/Inf engram delta")
+                    raise HTTPException(status_code=400, detail="Invalid engram delta (NaN/Inf)")
+                _rn = _ev32.norm(dim=1); _lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
+                if bool((_rn > _lim).any()):
+                    log.warning(f"⚠️ {client_key}: clipping {int((_rn > _lim).sum())} engram rows")
+                    engram_values = (_ev32 * torch.clamp(_lim / _rn.clamp_min(1e-12), max=1.0).unsqueeze(1)).to(torch.bfloat16).contiguous()
+                del _ev32, _rn
+            task_id = body.get("taskId")
+            task_meta = db["tasks"].get(task_id)
+            if task_meta is None: raise HTTPException(status_code=404, detail="Task expired")
+            if task_meta.get("round") != round_state["current_round"]:
+                log.info(f"🚫 {client_key}: stale submission — task round {task_meta.get('round')}, current round {round_state['current_round']}")
+                return _duplicate_response("stale_round")
+            cc_used = bool(body.get("crossCheckUsed", False))
+            cc_actual_seed = body.get("actualSeed")
+            cc_actual_steps = body.get("actualSteps")
+            cc_actual_bs = body.get("actualBatchSize")
+            cc_actual_opt = (body.get("actualOptimizer") or "").lower()
+            cc_solo_module = body.get("soloModule")
+            cc_solo_modules = body.get("soloModules")
+            cc_solo_split = body.get("soloSplit")
+            # Which training rule produced this delta, and how many local steps
+            # it took between synchronisations. Both are advisory: a delta is one
+            # flat vector, so the server cannot prove them, only check the round
+            # agrees (see solo_check.check_round_paradigms).
+            cc_paradigm = (body.get("paradigm") or "backprop")
+            try: cc_diloco_inner = int(body.get("dilocoInner") or 0)
+            except (TypeError, ValueError): cc_diloco_inner = 0
+            _PARADIGM_DECL[client_key] = {"submissionId": client_key,
+                                         "paradigm": cc_paradigm,
+                                         "dilocoInner": cc_diloco_inner}
+            if str(cc_paradigm).strip().lower() != "backprop":
+                log.info("🧠 %s: submitted a %s update (inner=%d); the merge path is "
+                         "still the whole-model layout, so this is recorded not verified",
+                         client_key, cc_paradigm, cc_diloco_inner)
+            if cc_solo_module is not None:
+                _SOLO_DECL[client_key] = {"submissionId": client_key,
+                                          "soloModule": cc_solo_module,
+                                          "soloModules": cc_solo_modules,
+                                          "soloSplit": cc_solo_split}
+            tgt_autocast = task_meta.get("targetAutocast")
+            if tgt_autocast and tgt_autocast != "any" and cc_used:
+                hw = client_hardware.get(client_key) or {}
+                native_ac = (hw.get("autocast") or "any").lower()
+                if native_ac in ("bf16", "fp32") and native_ac != tgt_autocast:
+                    log.info(f"ℹ️ {client_key}: pool forced {tgt_autocast}, client native {native_ac}")
+            # Pre-v2.7 clients don't report actualOptimizer, so an arriving
+            # delta implies the client either honored targetOptimizer or the
+            # v2.0+ client logic would have aborted the round. Record the
+            # expected optimizer in the delta metadata for post-hoc analysis.
+            tgt_opt_n = _norm_opt(task_meta.get("targetOptimizer"))
+            if cc_actual_opt and tgt_opt_n not in ("any", "") and _norm_opt(cc_actual_opt) != tgt_opt_n:
+                log.warning(f"⚠️ {client_key}: optimizer mismatch actual={_norm_opt(cc_actual_opt)} target={tgt_opt_n}")
+            cc_matches_ticket = False
+            if cc_used and CROSS_CHECK["ENABLED"]:
+                tgt_steps = task_meta.get("targetLocalSteps")
+                tgt_bs = task_meta.get("targetBatchSize")
+                tgt_seed = task_meta.get("targetSeed")
+                try:
+                    cc_matches_ticket = (
+                        tgt_steps is not None and cc_actual_steps is not None and int(cc_actual_steps) == int(tgt_steps)
+                        and tgt_bs is not None and cc_actual_bs is not None and int(cc_actual_bs) == int(tgt_bs)
+                        and tgt_seed is not None and cc_actual_seed is not None and int(cc_actual_seed) == int(tgt_seed)
+                    )
+                except (TypeError, ValueError): cc_matches_ticket = False
+            if HARDEN["MIN_TRAIN_TIME_S"] > 0 and not cc_matches_ticket:
+                t = task_tickets.get(client_key)
+                if t and t.get("taskId") == task_id:
+                    elapsed = time.time() - t["createdAt"]
+                    if elapsed < HARDEN["MIN_TRAIN_TIME_S"]:
+                        retry_after = int(HARDEN["MIN_TRAIN_TIME_S"] - elapsed) + 1
+                        log.warning(f"🚫 {client_key}: submit after {elapsed:.0f}s < {HARDEN['MIN_TRAIN_TIME_S']}s")
+                        raise HTTPException(status_code=429, detail=f"Minimum training time not met: {elapsed:.0f}s",
+                            headers={"Retry-After": str(retry_after), "X-Status": "wait"})
+            if HARDEN["MIN_SUBMIT_INTERVAL_S"] > 0 and not cc_matches_ticket:
+                last = client_last_submit.get(client_key, 0)
+                if last > 0:
+                    since = time.time() - last
+                    if since < HARDEN["MIN_SUBMIT_INTERVAL_S"]:
+                        retry_after = int(HARDEN["MIN_SUBMIT_INTERVAL_S"] - since) + 1
+                        raise HTTPException(status_code=429, detail=f"Minimum submit interval not met: {since:.0f}s",
+                            headers={"Retry-After": str(retry_after), "X-Status": "wait"})
+            shard_id_for_meta = task_meta.get("shardId")
+            try: rank = int(body.get("loraRank", LORA_CONFIG["FULL_RANK"]) or LORA_CONFIG["FULL_RANK"])
+            except Exception: rank = LORA_CONFIG["FULL_RANK"]
+            if rank <= 0: rank = LORA_CONFIG["FULL_RANK"]
+            try: local_steps = int(body.get("localSteps", 1) or 1)
+            except Exception: local_steps = 1
+            if local_steps <= 0: local_steps = 1
+            local_steps = min(local_steps, HARDEN["MAX_LOCAL_STEPS"])
+            # The token cap, merge weight and norm limit all grow with localSteps,
+            # so never credit more steps than the task assigned.
+            try: assigned_steps = int(task_meta.get("targetLocalSteps") or 0)
+            except (TypeError, ValueError): assigned_steps = 0
+            if 0 < assigned_steps < local_steps:
+                log.warning(f"⚠️ {client_key}: localSteps {local_steps} clamped to assigned {assigned_steps}")
+                local_steps = assigned_steps
+            # A3: the client reports the optimizer steps it actually took (and its accum), so the
+            # aggregate can be normalised by steps instead of by an assumed trajectory length.
+            # Absent fields mean a legacy client; they are stored as absent, never guessed.
+            try: opt_steps = int(body.get("optimizerSteps") or 0)
+            except Exception: opt_steps = 0
+            if opt_steps < 0: opt_steps = 0
+            if opt_steps > local_steps: opt_steps = local_steps
+            try: accum_steps = int(body.get("accum") or 0)
+            except Exception: accum_steps = 0
+            if accum_steps < 0: accum_steps = 0
+            if accum_steps > HARDEN["MAX_LOCAL_STEPS"]: accum_steps = HARDEN["MAX_LOCAL_STEPS"]
+            loss_raw = body.get("loss", (init_meta or {}).get("loss")); loss_float = None
+            try:
+                if loss_raw is not None:
+                    loss_float = float(loss_raw)
+                    if math.isnan(loss_float) or math.isinf(loss_float): loss_float = None
+            except Exception: loss_float = None
+            if loss_float is not None and not plausible_loss(loss_float):
+                log.warning(f"🚫 {client_key}: implausible reported loss {loss_float}")
+                PUB.event("implausible_loss", client=PUB.who(client_key), loss=loss_float)
+                raise HTTPException(status_code=400, detail={"reason": "implausible_loss"})
+            max_allowed = compute_max_allowed_norm(local_steps, rank)
+            abs_max = max(FL_CONFIG["DELTA_NORM_ABSOLUTE_MAX"], max_allowed * 3)
+            if delta_norm > abs_max:
+                ban_subnet(client_ip, f"delta norm {delta_norm:.0f} > {abs_max:.0f}")
+                raise HTTPException(status_code=400, detail=f"Delta too large ({delta_norm:.2f})")
+            ts = int(time.time() * 1000)
+            safe_key = client_key.replace(":", "_").replace(".", "_")
+            final_delta_path = str(DELTA_TEMP_DIR / f"delta_{safe_key}_{ts}.bin")
+            delta_metadata = {"nodeKey": client_key, "nodeIp": client_ip,
+                "ticketId": ((init_meta or {}).get("ticketId") or body.get("ticketId")),
+                "checksum": ((init_meta or {}).get("checksum") or body.get("checksum")),
+                "delta_norm": delta_norm, "rank": rank, "loss": loss_float,
+                "localSteps": local_steps, "tokensProcessed": _bounded_tokens(body, client_key, local_steps),
+                **({"optimizerSteps": opt_steps, "accum": accum_steps} if opt_steps > 0 else {}),
+                "normalized": False, "submittedAt": int(time.time() * 1000), "weightFormat": "bf16",
+                "shardId": shard_id_for_meta, "taskId": task_id, "crossCheckUsed": cc_used,
+                "actualSeed": cc_actual_seed, "actualSteps": cc_actual_steps,
+                "actualBatchSize": cc_actual_bs, "actualOptimizer": cc_actual_opt,
+                **({"soloModule": cc_solo_module, "soloModules": cc_solo_modules,
+                    "soloSplit": cc_solo_split} if cc_solo_module is not None else {}),
+                "paradigm": cc_paradigm, "dilocoInner": cc_diloco_inner,
+                "expected_optimizer": _norm_opt(task_meta.get("targetOptimizer")),   # ← add this
+            }
+            if delta_norm > max_allowed:
+                scale_factor = max_allowed / delta_norm
+                delta_metadata["normalized"] = True
+                with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
+                    mb = json.dumps(delta_metadata).encode('utf-8')
+                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
+                    offset = 0
+                    while offset < MODEL_SIZE:
+                        rp = min(10_000_000, MODEL_SIZE - offset)
+                        cb = in_f.read(rp * bpp)
+                        if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during normalization")
+                        ct = _decode_delta_chunk(bytearray(cb), fmt); ct.mul_(scale_factor)
+                        out_f.write(_encode_float32_to_bf16_bytes(ct)); offset += rp; del ct
+                    if engram_indices is not None and len(engram_indices) > 0:
+                        out_f.write(struct.pack('<I', len(engram_indices)))
+                        out_f.write(engram_indices.tobytes())
+                        es = (engram_values.float() * scale_factor).to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+                        out_f.write(es)
+                    else: out_f.write(struct.pack('<I', 0))
+            else:
+                with open(temp_delta_path, 'rb') as in_f, open(final_delta_path, 'wb') as out_f:
+                    mb = json.dumps(delta_metadata).encode('utf-8')
+                    out_f.write(struct.pack('<I', len(mb))); out_f.write(mb)
+                    offset = 0
+                    while offset < MODEL_SIZE:
+                        rp = min(10_000_000, MODEL_SIZE - offset)
+                        cb = in_f.read(rp * bpp)
+                        if not cb or len(cb) < rp * bpp: raise HTTPException(status_code=400, detail="Incomplete delta during copy")
+                        if fmt == "bf16": out_f.write(cb)
+                        else:
+                            ct = _decode_delta_chunk(bytearray(cb), fmt)
+                            out_f.write(_encode_float32_to_bf16_bytes(ct)); del ct
+                        offset += rp
+                    if engram_indices is not None and len(engram_indices) > 0:
+                        out_f.write(struct.pack('<I', len(engram_indices)))
+                        out_f.write(engram_indices.tobytes())
+                        out_f.write(engram_values.contiguous().view(torch.uint16).numpy().tobytes())
+                    else: out_f.write(struct.pack('<I', 0))
+            if temp_delta_path and os.path.exists(temp_delta_path): os.unlink(temp_delta_path)
+            temp_delta_path = None
+            submitted_path = None
+            pool_for_completion = None
+            with pool_lock:
+                if round_state.get("is_aggregating", False):
+                    log.warning(f"🚫 {client_key}: round ended during upload; discarding")
+                    return _duplicate_response("round_ended_during_upload")
+                _q = _check_submission_quota(client_key, client_ip)
+                if _q:
+                    log.warning(f"🚫 {client_key} over quota ({_q}); discarded")
+                    return _duplicate_response(_q)
+                pool_id = task_meta.get("poolId")
+                pool = pools.get(pool_id) if pool_id else None
+                if not pool or pool["status"] != "training":
+                    log.warning(f"🚫 {client_key}: pool {pool_id} missing/not training")
+                    return _duplicate_response("pool_gone")
+
+                # NEW: the submitter must be one of the clients the server
+                # itself placed in this pool. Closes the "fill remaining
+                # delta slots from outside" attack even if an attacker gets
+                # past submit_init via a stale uploadId or direct /fl/submit.
+                if client_key not in pool["clients"]:
+                    log.warning(f"🚫 {client_key}: not a member of pool {pool_id} — rejecting submission")
+                    return _duplicate_response("not_pool_member")
+
+                if client_key in pool["deltas"]:
+                    log.warning(f"🚫 {client_key}: already submitted to {pool_id}")
+                    return _duplicate_response("already_submitted")
+                _count_submission(client_key, client_ip, task_id)
+                pool["deltas"][client_key] = final_delta_path
+                _persist_submission(pool, client_key, final_delta_path, delta_metadata,
+                                    user_uuid=((get_current_user(request) or {}).get("uuid")))
+                submitted_path = final_delta_path
+                final_delta_path = None
+                client_pool_map.pop(client_key, None)
+                entry = round_state["participating_clients"].get(client_key)
+                if entry is None:
+                    round_state["participating_clients"][client_key] = {
+                        "joined": time.time(), "submitted": True, "ultimatum_sent": False, "poolId": pool_id}
+                else:
+                    entry["submitted"] = True; entry["ultimatum_sent"] = False; entry["poolId"] = pool_id
+                n_sub = len(pool["deltas"]); n_need = len(pool["clients"])
+                log.info(f"📥 {client_key} → pool {pool_id} ({n_sub}/{n_need}, chunk={pool['chunk_idx']}, "
+                         f"norm={delta_norm:.2f}, cc={cc_used}, "
+                         f"tgt_opt={_norm_opt(task_meta.get('targetOptimizer'))}, "
+                         f"tokens={delta_metadata['tokensProcessed']:,})")
+                PUB.event("submission", user=PUB.who(client_key), tokens=delta_metadata["tokensProcessed"], pool=pool_id, filled=f"{n_sub}/{n_need}", cross_check=bool(cc_used))
+                if _maybe_complete_pool(pool): pool_for_completion = pool
+                client_last_submit[client_key] = time.time()
+            if pool_for_completion is not None: _spawn_pool_completion(pool_for_completion)
+            with stats_lock:
+                global_stats["totalTokens"] += delta_metadata["tokensProcessed"]
+                global_stats["totalSteps"] += local_steps
+                if loss_float is not None and loss_float > 0:
+                    global_stats["lastLoss"] = loss_float
+                    global_stats["lossHistory"].append(loss_float)
+                    global_stats["lossHistory"] = global_stats["lossHistory"][-100:]
+                lora_stats["total_submissions"] += 1
+                lora_stats["rank_distribution"][str(rank)] = lora_stats["rank_distribution"].get(str(rank), 0) + 1
+                lora_stats["last_update"] = datetime.now(timezone.utc).isoformat()
+            auth_user = get_current_user(request)
+            if auth_user:
+                with users_lock:
+                    ur = users_db["users"].get(auth_user["uuid"])
+                    if ur:
+                        ur["stats"]["totalTokens"] = ur["stats"].get("totalTokens", 0) + delta_metadata["tokensProcessed"]
+                        ur["stats"]["totalSteps"] = ur["stats"].get("totalSteps", 0) + local_steps
+                        _credit_daily(ur["stats"], delta_metadata["tokensProcessed"], local_steps)
+                        save_users_db()
+            with _commit_lock:
+                save_global_state(); update_and_save_status(push_hf=False)
+            return {"status": "success", "globalStep": global_step, "normalized": delta_metadata["normalized"],
+                "round": round_state["current_round"], "loss": loss_float, "savedPath": submitted_path}
+    finally:
+        for p in (temp_delta_path, final_delta_path):
+            if p and os.path.exists(p):
+                try: os.unlink(p)
+                except Exception: pass
+
+# ============ HARDENING HELPERS ============
+def _free_disk_bytes() -> int:
+    try: return shutil.disk_usage(str(CHECKPOINT_DIR)).free
+    except Exception: return 1 << 60
+def _check_upload_capacity():
+    if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"]:
+        raise HTTPException(status_code=503, detail="Storage full, try later", headers={"Retry-After": "600"})
+def _check_upload_admission(total_bytes: int = 0):
+    """Called before an upload is accepted. With 20 clients finishing together, unbounded uploads each hold
+    ~3x their size on disk (chunks + assembled file + decompressed copy) and filled the disk."""
+    now = time.time()
+    with uploads_lock:
+        n_open = sum(1 for u in _active_uploads.values()
+                     if u.get("status") == "finalizing" or (u.get("status") == "open" and now - u.get("last_activity", 0) < 600))
+    cap = HARDEN["MAX_OPEN_UPLOADS"]
+    if cap > 0 and n_open >= cap:
+        raise HTTPException(status_code=503, detail="Upload queue full, retry shortly",
+                            headers={"Retry-After": "90", "X-Status": "wait"})
+    need = HARDEN["MIN_FREE_DISK_UPLOAD_BYTES"] + 2 * max(0, int(total_bytes or 0))   # floor + room for this one upload only
+    if _free_disk_bytes() < need:
+        raise HTTPException(status_code=503, detail="Storage low, try later", headers={"Retry-After": "300", "X-Status": "wait"})
+
+def _pending_cap_reached() -> bool:
+    cap = HARDEN["MAX_PENDING_DELTAS"]
+    return cap > 0 and len(round_state["pending_deltas"]) >= cap
+def _check_submission_quota(client_key: str, client_ip: str) -> Optional[str]:
+    rnd = round_state["current_round"]
+    lc, ls = HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"]
+    if lc > 0 and submit_counts_client.get((rnd, client_key), 0) >= lc: return "client_round_limit"
+    if ls > 0 and submit_counts_subnet.get((rnd, get_subnet(client_ip)), 0) >= ls: return "subnet_round_limit"
+    return None
+def _count_submission(client_key: str, client_ip: str, task_id: Optional[str]):
+    rnd = round_state["current_round"]
+    submit_counts_client[(rnd, client_key)] = submit_counts_client.get((rnd, client_key), 0) + 1
+    sn = (rnd, get_subnet(client_ip)); submit_counts_subnet[sn] = submit_counts_subnet.get(sn, 0) + 1
+    if len(submit_counts_client) > 5000:
+        for d in (submit_counts_client, submit_counts_subnet):
+            for k in [k for k in d if k[0] < rnd]: del d[k]
+    t = task_tickets.get(client_key)
+    if t and t.get("taskId") == task_id:
+        task_tickets.pop(client_key, None)
+        _persist_ticket_consumed(client_key, task_id)
+def _duplicate_response(reason: str) -> dict:
+    return {"status": "success", "duplicate": True, "reason": reason, "globalStep": global_step,
+            "normalized": False, "round": round_state["current_round"], "loss": None, "savedPath": None}
+def _issue_ticket(client_key: str, task_id: str):
+    with shard_lock:
+        t = task_tickets.get(client_key)
+        if (t and t.get("taskId") == task_id
+                and t.get("expiresAt", float("inf")) > time.time()): return
+        task_tickets[client_key] = {"taskId": task_id, "createdAt": time.time(), "round": round_state["current_round"]}
+        _persist_ticket(client_key, task_id, pools.get(client_pool_map.get(client_key, "")))
+        if len(task_tickets) > 20000:
+            for k in sorted(task_tickets, key=lambda k: task_tickets[k]["createdAt"])[:5000]:
+                task_tickets.pop(k, None)
+def _bounded_tokens(body: dict, client_key: str, local_steps: int) -> int:
+    try: claimed = max(0, int(body.get("tokensProcessed", 0) or 0))
+    except Exception: claimed = 0
+    t = task_tickets.get(client_key)
+    if t and t.get("taskId") == body.get("taskId"):
+        age = max(1.0, time.time() - t["createdAt"])
+    else:
+        if HARDEN["REQUIRE_TASK_TICKET"]: raise HTTPException(status_code=403, detail="No task issued to this client")
+        age = ROUND_CONFIG["MAX_ROUND_HOURS"] * 3600.0
+    cap = int(min(local_steps * HARDEN["MAX_TOKENS_PER_STEP"], age * HARDEN["MAX_TOKENS_PER_SEC"]))
+    if claimed > cap:
+        log.warning(f"⚠️ {client_key}: tokens {claimed:,} clamped to {cap:,}")
+        claimed = cap
+    return claimed
+def _guarded_process(path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict]):
+    if not upload_slots.acquire(timeout=HARDEN["UPLOAD_SLOT_WAIT_S"]):
+        raise HTTPException(status_code=503, detail="Server busy", headers={"Retry-After": "120"})
+    try: return process_compressed_payload(path, client_ip, client_key, request, init_meta)
+    finally: upload_slots.release()
+def _stream_f32_file(path, n_params: int, fmt: str, piece: int = 10_000_000):
+    enc = float32_to_fp8_array if fmt == "fp8" else float32_to_fp16_array if fmt == "fp16" else float32_to_bf16_array
+    with open(path, "rb") as f:
+        left = n_params
+        while left > 0:
+            a = np.fromfile(f, dtype=np.float32, count=min(piece, left))
+            if a.size == 0: break
+            left -= a.size
+            yield enc(a).tobytes()
+def _log_hardening_summary():
+    log.info("🛡️ Hardening: proxies=%s | quota client/subnet=%s/%s | krum f=%s ram=%dMB | "
+             "slots=%s | loss=%s | cross-check=%s" % (
+        [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]] or "NONE (headers ignored)",
+        HARDEN["MAX_SUBMISSIONS_PER_CLIENT_ROUND"], HARDEN["MAX_SUBMISSIONS_PER_SUBNET_ROUND"],
+        HARDEN["KRUM_F"], HARDEN["KRUM_RAM_BYTES"] // (1024 * 1024),
+        HARDEN["MAX_CONCURRENT_UPLOADS"], HARDEN["LOSS_CHECK_MODE"],
+        "ON" if CROSS_CHECK["ENABLED"] else "OFF"))
+    if not HARDEN["TRUSTED_PROXY_NETS"]: log.warning("⚠️ CROWDGPT_TRUSTED_PROXIES is empty: forwarding headers are ignored and every client is identified by its socket address.")
+def _log_cross_check_summary():
+    if not CROSS_CHECK["ENABLED"]: log.info(f"🔍 Cross-check: DISABLED"); return
+    log.info(f"🔍 Cross-check: ENABLED — pool={MATCHMAKING['POOL_SIZE']} (MANDATORY)")
+    log.info(f"   → targetBatchSize={CROSS_CHECK['TARGET_BATCH_SIZE']} targetLocalSteps={CROSS_CHECK['TARGET_LOCAL_STEPS']}")
+    log.info(f"   → accum={CROSS_CHECK['TARGET_ACCUM_STEPS']} (mainline), derived steps={_round_ref_steps(CROSS_CHECK.get('TARGET_LOCAL_STEPS')) or 'legacy'}")
+    log.info(f"   → targetOptimizer={CROSS_CHECK['TARGET_OPTIMIZER']}")
+    log.info(f"   → distance threshold={CROSS_CHECK['DISTANCE_THRESHOLD_RATIO']}x (2% absolute floor)")
+    log.info(f"   → ban at {CROSS_CHECK['BAN_THRESHOLD']} subnet strikes")
+    log.info(f"   → BACKEND exact; OPTIM normalize(adamw32→adamw_fp32, adamw8bit) + wildcard; OPTIM mix fp32/8bit allowed")
+    log.info(f"   → ASYMMETRIC autocast: FP32 pools accept any client (forced fp32), BF16 pools accept bf16 only")
+    log.info(f"   → POOL OPTIMIZER: weakest-link (any fp32-only member → whole pool trains fp32)")
+    log.info(f"   → POOL AUTOCAST: same-cc → bf16; mixed-cc → fp32")
+    log.info(f"   → SOLO RE-MATCHING: solo forming pools re-scanned on every poll (v2.3)")
+    log.info(f"   → solo BF16 pools dissolve after {MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s")
+    log.info(f"   → solo FP32 pools dissolve after {MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
+
+def process_compressed_payload(compressed_path: str, client_ip: str, client_key: str, request: Request, init_meta: Optional[dict] = None):
+    temp_decompressed = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".dec") as dec_file:
+            temp_decompressed = dec_file.name
+        dec_size = 0
+        with open(compressed_path, 'rb') as f:
+            magic = f.read(2); f.seek(0)
+            with open(temp_decompressed, 'wb') as dec:
+                if len(magic) >= 2 and magic[0] == 0x1f and magic[1] == 0x8b:
+                    with gzip.open(f, 'rb') as gz:
+                        while True:
+                            chunk = gz.read(1024 * 1024)
+                            if not chunk: break
+                            dec_size += len(chunk)
+                            if dec_size > MAX_DECOMPRESSED_BYTES:
+                                raise HTTPException(status_code=413, detail="Decompressed payload too large")
+                            dec.write(chunk)
+                else:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk: break
+                        dec_size += len(chunk)
+                        if dec_size > MAX_DECOMPRESSED_BYTES:
+                            raise HTTPException(status_code=413, detail="Payload too large")
+                        dec.write(chunk)
+        return process_decompressed_payload(temp_decompressed, client_ip, client_key, request, init_meta)
+    finally:
+        if temp_decompressed and os.path.exists(temp_decompressed):
+            try: os.unlink(temp_decompressed)
+            except Exception: pass
+
+# ============ CROSS-CHECK COHORT ============
+_REPLAY = {"evaluate": None, "base_loss": None, "margin": None,
+           "base_windows": None, "bf16_band": 0.0}
+# DiLoCo's carried gradient: momentum * (grad_t - grad_{t-1}) needs grad_{t-1},
+# and the server never materialises a mean, so it keeps sum(eff * delta) here.
+_OUTER = {"grad": None, "momentum": None, "rounds": 0}
+
+
+# Aggregator anchoring: the one participant that holds the whole model can take an
+# ordinary gradient step on the true terminal loss every N rounds, which is what
+# a MOSAIC slice can never do (it only ever sees a local surrogate). The step
+# itself is supplied by the deployment -- only it knows where the data and the
+# optimizer live -- so this holds a callable, not a training loop.
+_ANCHOR = {"step": None, "every": 0, "rounds": 0, "lastLoss": None}
+
+
+def anchor_every() -> int:
+    """Anchor cadence for this round: ``CROWDGPT_ANCHOR_EVERY`` wins over the API."""
+    return _resolve_anchor_every(os.getenv("CROWDGPT_ANCHOR_EVERY"), default=_ANCHOR["every"])
+
+
+def set_anchor_step(step_fn=None, *, every: int = 0):
+    """Register the aggregator's full-model step, and how often to take it.
+
+    ``step_fn()`` must take one gradient step of the *whole* model on the true
+    terminal loss and return the loss it saw. It is called by
+    ``apply_round_aggregation`` after the round's deltas are merged and the norm
+    sanity check has passed, so the anchored weights are what the next round
+    starts from. Anchoring is off by default (``every=0``), which is exactly the
+    behaviour every deployment had before this existed.
+    """
+    _ANCHOR["step"] = step_fn
+    _ANCHOR["every"] = _resolve_anchor_every(every)
+    state = anchor_state_now()
+    if state["level"] == "misconfigured":
+        log.error("🚨 ANCHOR MISCONFIGURED — %s", state["warning"])
+    elif state["level"] == "ok":
+        log.info("⚓ Aggregator anchoring: one full-model step every %d round(s)", state["every"])
+    else:
+        log.info("Aggregator anchoring disabled (no cadence configured)")
+    return state
+
+
+def anchor_state_now() -> dict:
+    """Machine-readable anchor state, for the round status and the pool log."""
+    return _anchor_state(every=anchor_every(), has_step=_ANCHOR["step"] is not None,
+                         rounds=_ANCHOR["rounds"], last_loss=_ANCHOR["lastLoss"])
+
+
+def outer_momentum() -> float:
+    """Configured outer momentum for the round, re-read each time.
+
+    ``CROWDGPT_OUTER_MOMENTUM`` defaults to 0.0 = off, which is what every
+    deployment before DiLoCo shipped with: plain weighted-mean SGD. Turning it on
+    multiplies each round's update by (1 + momentum) and adds the carried term,
+    so it must be an explicit choice.
+    """
+    return _resolve_outer_momentum(os.getenv("CROWDGPT_OUTER_MOMENTUM"))
+
+
+def _outer_grad_buffer():
+    """The carried gradient vector, allocated on first use and reused.
+
+    float32 to match ``global_weights``: a bf16 buffer would need a full-size
+    float32 temporary per accumulation, which costs more peak memory than it saves.
+    """
+    g = _OUTER.get("grad")
+    if g is None:
+        needed = _outer_buffer_bytes(MODEL_SIZE, 4)
+        if not _mem_guard(needed + 1.0, "outer momentum buffer"):
+            log.warning(f"⚠️ Outer momentum disabled this round: {needed:.2f} GB "
+                        f"buffer does not fit under the memory guard")
+            return None
+        g = torch.zeros(MODEL_SIZE, dtype=torch.float32)
+        _OUTER["grad"] = g
+    return g
+_LAST_OBJECTIVE_CHECK = {}
+# SOLO module declarations per client, so a round can be checked as a whole
+# ("every module covered exactly once, one shared split"). Advisory only: a delta
+# is a single flat vector, so the server cannot prove which module a peer trained.
+_SOLO_DECL = {}
+# Advisory per-client record of the training rule and DiLoCo inner steps declared
+# in submit_extra; a delta is one flat vector, so the server can only check that
+# the round agrees (solo_check.check_round_paradigms), not verify the claim. That
+# function returns verified=False on purpose: a peer-chosen string is not proof,
+# and the round record carries the caveat so nobody reads agreement as assurance.
+_PARADIGM_DECL = {}
+
+
+def objective_gate_state() -> dict:
+    """What the objective gate can prove right now (see ``solo_check.gate_state``)."""
+    return gate_state(evaluate=_REPLAY.get("evaluate"),
+                      base_windows=_REPLAY.get("base_windows"),
+                      bf16_band=_REPLAY.get("bf16_band", 0.0))
+
+
+def _announce_gate() -> dict:
+    """Log the gate's capability loudly enough that it cannot be missed.
+
+    A gate with no evaluator accepts every delta, so a misconfigured production
+    server looks exactly like a healthy one from the outside — the round fills
+    with "accepted" and nobody learns that nothing was measured. This runs at
+    configuration time and again every round.
+    """
+    state = objective_gate_state()
+    level = state["level"]
+    if level == "unmeasured":
+        log.error("🚨 OBJECTIVE GATE UNMEASURED — no replay evaluator is registered, so "
+                  "every delta in every round is ACCEPTED without being measured. "
+                  "Call set_replay_evaluator(evaluate, base_windows=[...], bf16_band=...) "
+                  "before running a production round.")
+    elif level == "degraded":
+        log.warning(f"⚠️ OBJECTIVE GATE DEGRADED — {state['warning']}")
+    else:
+        log.info(f"✅ Objective gate: paired on {state['windows']} windows, "
+                 f"bf16 band {state['bf16Band']:.2e}")
+    try:
+        PUB.event("objective_gate", level=level, windows=state["windows"],
+                  measured=state["measured"], paired=state["paired"],
+                  bf16Band=state["bf16Band"])
+    except Exception:
+        pass
+    return state
+
+
+def set_replay_evaluator(evaluate=None, *, base_loss=None, margin=None,
+                         base_windows=None, bf16_band=0.0):
+    """Register the held-out replay used to accept or reject a round's deltas.
+
+    ``evaluate(path)`` applies that delta to the base weights and returns the
+    held-out loss; if it returns a **sequence of per-window losses** and
+    ``base_windows`` holds the same number of base-weight losses, the gate judges
+    with the paired rule (``solo_check.judge_paired``). That is the fix for the
+    false positives the author reported from v1: a fixed 1e-4 floor has no
+    notion of window noise (measured 3-sigma is exactly 1e-4 at one window,
+    2.1e-3 at four, 3.9e-3 at eight), so honest peers were rejected for
+    variation that is indistinguishable from a regression.
+
+    ``bf16_band`` is the measured cost of shipping the delta as bf16
+    (``solo_check.bf16_band_from_replay``); it widens the margin instead of
+    silently deciding the verdict. Left unset, the gate still accepts what it
+    cannot measure (``accept_unmeasured``) — a server that cannot replay must not
+    reject, which is what made the old distance gate invent false positives.
+    """
+    _REPLAY["evaluate"] = evaluate
+    _REPLAY["base_loss"] = base_loss
+    _REPLAY["margin"] = margin
+    _REPLAY["base_windows"] = list(base_windows) if base_windows else None
+    _REPLAY["bf16_band"] = float(bf16_band)
+    _announce_gate()
+
+
+def objective_check_summary() -> dict:
+    """The last round's per-delta verdicts, advisory for the round record."""
+    return dict(_LAST_OBJECTIVE_CHECK)
+
+
+def _objective_cross_check_cohort(paths: List[str], model_size: int):
+    """Accept deltas unless they measurably raise held-out loss.
+
+    The decision lives in ``solo_check.select_by_objective`` so it can be tested
+    without importing this module (which binds a port). The old Krum gate judged
+    the *geometry* of stochastic deltas, which differs between honest clients
+    that trained on different shards or for different token counts; at n=2 it
+    discarded both of them on a 10% disagreement. Accepting on the objective
+    means the only way to be rejected is to be measured as harmful, and a server
+    with no replay evaluator accepts what it cannot measure.
+    """
+    global _LAST_OBJECTIVE_CHECK
+    if not paths:
+        _LAST_OBJECTIVE_CHECK = {}
+        return [], [], [], []
+    evaluate = _REPLAY["evaluate"]; base_loss = _REPLAY["base_loss"]
+    margin = _REPLAY["margin"] if _REPLAY["margin"] is not None else DEFAULT_FLOOR
+    kept, weights, rejected, unreadable, verdicts = select_by_objective(
+        paths, open_delta=open_delta, model_size=model_size,
+        evaluate=evaluate, base_loss=base_loss, margin=margin,
+        base_windows=_REPLAY.get("base_windows"),
+        bf16_band=_REPLAY.get("bf16_band", 0.0))
+    summary = summarise(verdicts)
+    summary["gate"] = _announce_gate()
+    _LAST_OBJECTIVE_CHECK = summary
+    if summary["gate"]["level"] == "unmeasured" and summary["accepted"]:
+        log.error(f"🚨 {summary['accepted']} delta(s) ACCEPTED WITHOUT MEASUREMENT this round "
+                  f"(gate level '{summary['gate']['level']}'). Any peer can submit any delta.")
+    for p in unreadable:
+        log.error(f"Cannot open delta {p}")
+    if rejected:
+        log.warning(f"⚠️ Cross-check: {len(rejected)} delta(s) rejected on a measured "
+                    f"held-out regression (max {summary['max_regression']}, margin {margin})")
+    if kept:
+        log.info(f"✅ Cross-check: {summary['accepted']}/{summary['submissions']} accepted by replay"
+                 + (" (no evaluator wired: accepted unmeasured, no rejection possible)"
+                    if evaluate is None else f", margin {margin}"))
+    return kept, weights, rejected, unreadable
+
+
+def _cross_check_cohort(paths: List[str], model_size: int):
+    """Dispatch: objective acceptance (default) or the legacy geometry gate."""
+    mode = (os.environ.get("CROWDGPT_CROSS_CHECK", "objective") or "objective").strip().lower()
+    if mode != "legacy":
+        return _objective_cross_check_cohort(paths, model_size)
+    return _legacy_cross_check_cohort(paths, model_size)
+
+
+def _legacy_cross_check_cohort(paths: List[str], model_size: int):
+    n = len(paths)
+    if n == 0: return [], [], [], []
+    if n == 1: return paths, [1.0], [], []
+    dfs = []
+    unreadable = []
+    for p in paths:
+        try: dfs.append(open_delta(p, model_size))
+        except Exception as e: log.error(f"Cannot open delta {p}: {e}"); unreadable.append(p)
+    if len(dfs) < 2:
+        if len(dfs) == 1:
+            log.warning(f"📥 Cross-check: only 1 readable delta — keeping it, discarding {len(unreadable)}")
+            return [dfs[0].path], [1.0], [], unreadable
+        return [], [], [], paths
+    if len(dfs) == 2:
+        toks = [max(1, d.tokens) for d in dfs]
+        total = sum(toks)
+        weights = [t/total for t in toks]
+        log.info(f"📥 Cross-check: 2 deltas (no 3-way possible, no trust)")
+        try:
+            dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
+            if bad[0] or bad[1]:
+                log.warning(f"⚠️ Cross-check: NaN/Inf in n=2 cohort — discarding both")
+                return [], [], [], [d.path for d in dfs] + unreadable
+            d = math.sqrt(max(0.0, float(dist_sq[0, 1].item())))
+            min_norm = math.sqrt(max(1.0, min(float(sq_norms[0].item()), float(sq_norms[1].item()))))
+            if d > 0.10 * min_norm:
+                log.warning(f"⚠️ Cross-check: 2-client divergence {d:.2e} > 10% of norm {min_norm:.2e} — DISCARDING BOTH")
+                return [], [], [], [d.path for d in dfs] + unreadable
+        except Exception as e:
+            log.error(f"n=2 distance check failed: {e}")
+            return [], [], [], [d.path for d in dfs] + unreadable
+        return [d.path for d in dfs], weights, [], unreadable
+    try:
+        dist_sq, bad, sq_norms = streaming_pairwise_sq_l2(dfs, max_ram_bytes=HARDEN["KRUM_RAM_BYTES"])
+    except Exception as e:
+        log.error(f"Cross-check distance computation failed: {e}; falling back to token-weight")
+        toks = [max(1, d.tokens) for d in dfs]
+        total = sum(toks)
+        return [d.path for d in dfs], [t/total for t in toks], [], unreadable
+    good = [i for i in range(len(dfs)) if not bad[i]]
+    bad_idx = [i for i in range(len(dfs)) if bad[i]]
+    for i in bad_idx: log.warning(f"🚩 Cross-check: NaN/Inf in delta {dfs[i].path}")
+    if len(good) < 2:
+        log.warning(f"🚩 Cross-check: only {len(good)}/{len(dfs)} good — flagging bad, discarding good")
+        return [], [], [dfs[i].path for i in bad_idx] + unreadable, [dfs[i].path for i in good]
+    core_i, core_j, core_dist_sq = None, None, float('inf')
+    for ai in range(len(good)):
+        for bi in range(ai + 1, len(good)):
+            i, j = good[ai], good[bi]
+            d = float(dist_sq[i, j].item())
+            if d < core_dist_sq: core_dist_sq = d; core_i, core_j = i, j
+    core_dist = math.sqrt(max(0.0, core_dist_sq))
+    min_norm = math.sqrt(max(1.0, min(float(sq_norms[i].item()) for i in good)))
+    abs_floor = 0.02 * min_norm
+    ratio = CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"]
+    threshold = max(ratio * core_dist, abs_floor)
+    kept_idx = [core_i, core_j]
+    flagged_idx = list(bad_idx)
+    for k in good:
+        if k == core_i or k == core_j: continue
+        d_ik = math.sqrt(max(0.0, float(dist_sq[core_i, k].item())))
+        d_jk = math.sqrt(max(0.0, float(dist_sq[core_j, k].item())))
+        min_k = min(d_ik, d_jk)
+        if min_k > threshold:
+            flagged_idx.append(k)
+            log.warning(f"🚩 Cross-check outlier: {dfs[k].path} (min_dist_to_core={min_k:.4e} > threshold={threshold:.4e}, core_dist={core_dist:.4e}, floor={abs_floor:.4e})")
+        else: kept_idx.append(k)
+    if not any(f not in bad_idx for f in flagged_idx):
+        log.info(f"✅ Cross-check: all {len(kept_idx)} kept (core_dist={core_dist:.4e}, threshold={threshold:.4e})")
+    kept_paths = [dfs[i].path for i in kept_idx]
+    flagged_paths = [dfs[i].path for i in flagged_idx]
+    toks = [max(1, dfs[i].tokens) for i in kept_idx]
+    total = sum(toks)
+    weights = [t/total for t in toks] if total > 0 else [1.0/len(kept_idx)]*len(kept_idx)
+    return kept_paths, weights, flagged_paths, unreadable
+
+# ============ AGGREGATION (WITH ANTI-HALVING SAFEGUARDS) ============
+_prev_weight_norm = {"v": 0.0}
+
+def _compute_norm_server(path: str, model_size: int) -> float:
+    try: df = open_delta(path, model_size)
+    except Exception: return 0.0
+    try:
+        with open(path, 'rb') as f:
+            f.seek(df.base_offset)
+            total_sq = 0.0; remaining = model_size; chunk = 4_194_304
+            while remaining > 0:
+                read = min(chunk, remaining)
+                raw = f.read(read * 2)
+                if len(raw) < read * 2: return 0.0
+                arr = torch.from_numpy(np.frombuffer(raw, dtype=np.int16).copy()).view(torch.bfloat16).to(torch.float32)
+                if not bool(torch.isfinite(arr).all()): return 0.0
+                total_sq += float((arr * arr).sum().item())
+                remaining -= read
+    except Exception: return 0.0
+    return math.sqrt(max(0.0, total_sq))
+
+def apply_round_aggregation(ready_pool_list: List[dict]):
+    global global_weights, global_step
+    if not ready_pool_list:
+        log.warning("⚠️ No pool results to aggregate"); return
+    lr = _server_lr(global_step)
+    wd = FL_CONFIG["WEIGHT_DECAY"]
+    cap = FL_CONFIG["MAX_DELTA_APPLY_NORM"]
+    mxn = FL_CONFIG["MAX_WEIGHT_NORM"]
+    n_ref = _round_ref_steps(CROSS_CHECK.get("TARGET_LOCAL_STEPS"))
+    step_before = global_step
+    n_pools = len(ready_pool_list)
+    # A3: weight pools by the tokens their merged delta represents instead of 1/n_pools.
+    # Unknown counts count as one average pool so a pool is never silently dropped.
+    raw_tokens = [_pool_token_count(pr) for pr in ready_pool_list]
+    if sum(raw_tokens) > 0:
+        known = [t for t in raw_tokens if t > 0]
+        fill = max(1, int(sum(known) / len(known)))
+        w = [t if t > 0 else fill for t in raw_tokens]
+        tot = float(sum(w))
+        pool_w = [x / tot for x in w]
+    else:
+        pool_w = [1.0 / n_pools] * n_pools if n_pools else []
+    if len(pool_w) != n_pools:            # never silently drop a pool
+        pool_w = [1.0 / n_pools] * n_pools if n_pools else []
+    log.info(f"🧮 Merging {n_pools} pool result(s) "
+             f"(lr={lr:.4f}, pool_w={[round(x, 4) for x in pool_w]}, wd={wd}, "
+             f"delta_cap={cap}, max_norm={mxn}, targetOptSteps={n_ref or 'legacy'})")
+    if not _mem_guard(1.5, "pool aggregation"):
+        log.error("❌ Skipping aggregation — memory pressure. Round advances WITHOUT model update.")
+        for pool_result in ready_pool_list:
+            for path, _weight in pool_result.get("deltas", []):
+                try: os.remove(path)
+                except Exception: pass
+        return
+    mom = outer_momentum()
+    grad_buf = _outer_grad_buffer() if mom > 0 else None
+    if mom > 0 and grad_buf is None:
+        mom = 0.0
+    oscale = _outer_scales(lr=lr, momentum=mom) if mom > 0 else None
+    with shard_lock:
+        if grad_buf is not None:
+            # The carried term is added once per round, then the buffer becomes this
+            # round's gradient (accumulated delta by delta below).
+            global_weights.add_(grad_buf, alpha=oscale["carry"])
+            grad_buf.zero_()
+        pre_norm_sq = 0.0; cs = 10_000_000
+        for i in range(0, MODEL_SIZE, cs):
+            chunk = global_weights[i:i + cs].float()
+            pre_norm_sq += torch.sum(chunk * chunk).item()
+            del chunk
+        pre_norm = math.sqrt(pre_norm_sq)
+        global_weights.mul_(1.0 - lr * wd)
+    engram_accumulator = {}
+    row_lim = HARDEN["ENGRAM_ROW_NORM_MAX"]
+    total_applied = 0; total_tokens = 0; clipped_count = 0; rejected_count = 0
+    step_scaled = 0; legacy_steps = 0; step_scales = []; pool_n_refs = []
+    for pool_result, pw in zip(ready_pool_list, pool_w):
+        pool_id = pool_result["pool_id"]
+        # A3's reference is the step count *this pool's round* asked for: the round budget is
+        # hardware-scaled, so one global number would rescale a homogeneous pool on a bigger
+        # card (63 steps -> clamp(16/63) = 0.5) and silently halve its delta.  Pools that do not
+        # declare a budget fall back to the count their survivors agree on, then to the global
+        # nominal value.
+        _ptarget = pool_result.get("target_steps")
+        if _ptarget:
+            pool_n_ref = _round_ref_steps(_ptarget) or n_ref
+        else:
+            _pstats = _pool_delta_stats(pool_result.get("deltas", []))
+            pool_n_ref = int(_pstats.get("optimizerSteps") or 0) or n_ref
+        pool_n_refs.append(pool_n_ref)
+        for path, weight in pool_result["deltas"]:
+            try:
+                md = _delta_metadata(path)
+                if md is None:
+                    log.error(f"🚨 REJECTING {path}: metadata missing/corrupt")
+                    rejected_count += 1
+                    try: os.remove(path)
+                    except Exception: pass
+                    continue
+                dnorm = float(md.get("delta_norm", 0.0))
+                if not math.isfinite(dnorm) or dnorm <= 0:
+                    log.error(f"🚨 REJECTING {path}: delta_norm={dnorm}")
+                    rejected_count += 1
+                    try: os.remove(path)
+                    except Exception: pass
+                    continue
+                try:
+                    df = open_delta(path, MODEL_SIZE)
+                    actual_norm = _compute_norm_server(path, MODEL_SIZE)
+                    if actual_norm <= 0:
+                        log.error(f"🚨 REJECTING {path}: actual norm=0 or NaN/Inf")
+                        rejected_count += 1
+                        try: os.remove(path)
+                        except Exception: pass
+                        continue
+                    ratio_check = actual_norm / dnorm
+                    if ratio_check < 0.8 or ratio_check > 1.25:
+                        log.error(f"🚨 REJECTING {path}: metadata={dnorm:.2f} vs actual={actual_norm:.2f}")
+                        rejected_count += 1
+                        try: os.remove(path)
+                        except Exception: pass
+                        continue
+                except Exception as e:
+                    log.error(f"🚨 REJECTING {path}: open_delta failed: {e}")
+                    rejected_count += 1
+                    try: os.remove(path)
+                    except Exception: pass
+                    continue
+                scale = (cap / dnorm) if (dnorm > cap > 0) else 1.0
+                if scale < 1.0:
+                    clipped_count += 1
+                    log.warning(f"⚠️ Delta cap tripped for {path}: ‖δ‖={dnorm:.1f} > cap={cap:.1f}; scaled by {scale:.4f}")
+                # A3: normalise by the number of optimizer steps the delta actually took, so a
+                # volunteer that ran fewer/more steps than the round target contributes the
+                # right *rate*, not the right *distance*.  Legacy deltas are applied as-is.
+                if _delta_opt_steps(md) is None:
+                    step_scale = 1.0
+                    legacy_steps += 1
+                else:
+                    step_scale = _step_scale(pool_n_ref, md)
+                    if step_scale != 1.0: step_scaled += 1
+                step_scales.append(round(step_scale, 4))
+                eff = pw * weight * step_scale * scale
+                if weight > 0:
+                    with shard_lock:
+                        if grad_buf is None:
+                            stream_add_base_delta(global_weights, df, lr * eff)
+                        else:
+                            stream_add_base_delta_pair(global_weights,
+                                                       oscale["weight"] * eff,
+                                                       grad_buf, oscale["buffer"] * eff, df)
+                    eng_idx, eng_val = read_engram_tail(df, MODEL_CONFIG["dim"])
+                    if eng_idx is not None and len(eng_idx) > 0:
+                        evf = eng_val.float()
+                        rn = evf.norm(dim=1)
+                        ok = torch.isfinite(rn)
+                        rscale = torch.where(ok, torch.clamp(row_lim / rn.clamp_min(1e-12), max=1.0), torch.zeros_like(rn))
+                        evf = (torch.where(ok.unsqueeze(1), evf, torch.zeros_like(evf)) * rscale.unsqueeze(1))
+                        for idx, val, okk in zip(eng_idx.tolist(), evf, ok.tolist()):
+                            if not okk or not (0 <= idx < ENG_NUM_BUCKETS): continue
+                            if idx not in engram_accumulator:
+                                # [weighted sum, raw weight (trust ramp), effective weight (average)]
+                                engram_accumulator[idx] = [torch.zeros(MODEL_CONFIG["dim"], dtype=torch.float32), 0.0, 0.0]
+                            acc = engram_accumulator[idx]
+                            acc[0] += val * eff
+                            acc[1] += weight
+                            acc[2] += eff
+                total_applied += 1
+                total_tokens += df.tokens
+            except Exception as e:
+                log.error(f"Failed to apply {path} (pool {pool_id}): {e}")
+                import traceback; traceback.print_exc()
+            finally:
+                try: os.remove(path)
+                except Exception: pass
+                gc.collect(); _trim_heap()
+    with shard_lock:
+        norm_sq = 0.0; cs = 10_000_000
+        for i in range(0, MODEL_SIZE, cs):
+            chunk = global_weights[i:i + cs].float()
+            norm_sq += torch.sum(chunk * chunk).item()
+            del chunk
+        norm = math.sqrt(norm_sq)
+        if pre_norm > 0 and norm > 0:
+            ratio = norm / pre_norm
+            if ratio < 0.70 or ratio > 1.50:
+                PUB.event("aggregation_reverted", step=step_before, norm_before=pre_norm, norm_after=norm, ratio=ratio)
+                log.error(f"🚨🚨 AGGREGATION SANITY FAIL: norm {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f}). Reverting from disk, NOT advancing step.")
+                if not (load_model_weights() and load_engram_weights()):
+                    log.error("🚨 Revert reload FAILED; in-memory weights still contain the discarded round")
+                if grad_buf is not None:
+                    # The round was discarded, so its gradient is not a real gradient:
+                    # carrying it would push the next round with momentum from an
+                    # update that never happened.
+                    grad_buf.zero_()
+                    log.warning("Outer momentum buffer reset after revert")
+                with stats_lock: global_step = step_before
+                for pool_result in ready_pool_list:
+                    for path, _w in pool_result.get("deltas", []):
+                        try: os.remove(path)
+                        except Exception: pass
+                return
+            else:
+                log.info(f"✅ Norm sanity: {pre_norm:.1f} → {norm:.1f} (ratio={ratio:.3f})")
+        if norm > mxn:
+            global_weights.mul_(mxn / norm)
+            log.warning(f"⚠️ Weight norm {norm:.2f} clipped to {mxn}")
+        if engram_accumulator:
+            log.info(f"🧠 Updating {len(engram_accumulator)} engram buckets")
+            ftw = HARDEN["ENGRAM_FULL_TRUST_WEIGHT"]
+            for idx, (vs, ws, weff) in engram_accumulator.items():
+                if weff > 0:
+                    trust = min(1.0, ws / ftw) if ftw > 0 else 1.0
+                    avg = vs / weff
+                    sp = idx * MODEL_CONFIG["dim"]; ep = sp + MODEL_CONFIG["dim"]
+                    global_engram_weights[sp:ep] += avg * (lr * trust)   # pool_w/step_scale/trust folded into avg
+            del engram_accumulator
+            gc.collect(); _trim_heap()
+        every = anchor_every()
+        if _ANCHOR["step"] is not None and _should_anchor(global_step + 1, every):
+            # Measured at 65 M: this is the only change that closes MOSAIC's gap
+            # to backprop (5.5854 vs 5.8121-5.8516 without, both at 488 rounds).
+            try:
+                _ANCHOR["lastLoss"] = float(_ANCHOR["step"]())
+                _ANCHOR["rounds"] += 1
+                anchored = True
+            except Exception as exc:                      # a broken deployment hook
+                log.error("❌ Anchor step failed at round %d: %s", global_step + 1, exc)
+                anchored = False
+        else:
+            anchored = False
+        with stats_lock: global_step += 1
+        save_global_state()
+    if anchored:
+        PUB.event("anchor_step", step=global_step, loss=_ANCHOR["lastLoss"],
+                  every=every, rounds=_ANCHOR["rounds"])
+        log.info("⚓ Anchor step %d: full-model step on the true loss every %d rounds "
+                 "(loss %.4f)", _ANCHOR["rounds"], every, _ANCHOR["lastLoss"])
+    PUB.event("aggregation", step=global_step, pools=n_pools, applied=total_applied, rejected=rejected_count, clipped=clipped_count, tokens=total_tokens, norm=norm, lr=lr,
+              poolWeights=[round(x, 4) for x in pool_w], stepScales=sorted(set(step_scales)),
+              poolNRefs=pool_n_refs,
+              stepScaled=step_scaled, legacySteps=legacy_steps, maxDeltaApplyNorm=cap,
+              outerMomentum=mom)
+    log.info(f"✅ SGD step {global_step}: applied {total_applied}, rejected {rejected_count}, "
+             f"tokens={total_tokens:,}, norm={norm:.2f}, lr={lr:.4f}, clipped={clipped_count}/{total_applied}, "
+             f"step_scaled={step_scaled}, legacy_steps={legacy_steps}"
+             + (f", outer_momentum={mom} (x{1.0 + mom:.2f} update)" if mom > 0 else ""))
+    if HARDEN["LOSS_CHECK_MODE"] == "off": handle_checkpoints()
+    gc.collect(); _trim_heap()
+
+# ============ FASTAPI + /fl/* ENDPOINTS ============
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(title="CrowdGPT Continuous FL Coordinator (v2.3)")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+@app.middleware("http")
+async def _measure_control_plane(request: Request, call_next):
+    """Count control-plane bytes; bulk object PUTs are deliberately excluded."""
+    path = request.url.path
+    counted = path.startswith("/fl/") and not path.startswith("/fl/object")
+    if counted:
+        try: CONTROL_PLANE["bytesIn"] += int(request.headers.get("content-length") or 0)
+        except ValueError: pass
+    response = await call_next(request)
+    if counted:
+        CONTROL_PLANE["requests"] += 1
+        try: CONTROL_PLANE["bytesOut"] += int(response.headers.get("content-length") or 0)
+        except ValueError: pass
+        CONTROL_PLANE["round"] = round_state["current_round"]
+    return response
+
+@app.middleware("http")
+async def _stamp_country_middleware(request: Request, call_next):
+    stamp_client_country(request)
+    response = await call_next(request)
+    stamp_client_country(request)
+    return response
+
+@app.get("/api/geo")
+def api_geo(mode: str = "active"):
+    """
+    mode=active      → clients seen within IP_TIMEOUT_S  (live)
+    mode=round       → clients participating in current round
+    mode=registered  → all client_hardware entries with a country (in-memory)
+    mode=all_time    → every client ever seen, dedup'd per user (persisted)
+    """
+    if mode not in ("active", "round", "registered", "all_time"):
+        mode = "active"
+    now = time.time()
+    alpha_counts: Dict[str, int] = {}
+
+    if mode == "all_time":
+        with user_countries_lock:
+            for entry in user_countries.values():
+                cc = entry.get("country")
+                if cc:
+                    alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
+    else:
+        if mode == "active":
+            keys = [ck for ck, ts in list(active_clients.items())
+                    if now - ts <= FL_CONFIG["IP_TIMEOUT_S"]]
+        elif mode == "round":
+            keys = list(round_state.get("participating_clients", {}).keys())
+        else:  # registered
+            keys = list(client_hardware.keys())
+        for ck in keys:
+            cc = (client_hardware.get(ck) or {}).get("country")
+            if cc:
+                alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
+
+    numeric_counts: Dict[str, int] = {}
+    for cc, n in alpha_counts.items():
+        num = _alpha2_to_numeric(cc)
+        if num:
+            numeric_counts[num] = numeric_counts.get(num, 0) + n
+
+    return {
+        "mode": mode,
+        "window_s": FL_CONFIG["IP_TIMEOUT_S"] if mode == "active" else None,
+        "total": sum(alpha_counts.values()),
+        "by_alpha2":  dict(sorted(alpha_counts.items(),  key=lambda kv: (-kv[1], kv[0]))),
+        "by_numeric": dict(sorted(numeric_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/admin/geo_debug")
+def admin_geo_debug(request: Request, secret: str = ""):
+    """One-shot diagnostic: tells you exactly what the server sees."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    now = time.time()
+    peer = request.client.host if request.client else "?"
+    return {
+        "backend": _GEOIP_BACKEND or "disabled",
+        "self": {
+            "peer_ip":          peer,
+            "is_trusted":       _peer_in_trusted(request),
+            "trusted_nets":     [str(n) for n in HARDEN["TRUSTED_PROXY_NETS"]],
+            "cf_ipcountry":     request.headers.get("cf-ipcountry"),
+            "cf_connecting":    request.headers.get("cf-connecting-ip"),
+            "resolved_ip":      get_client_ip(request),
+            "resolved_country": get_client_country(request),
+        },
+        "counts": {
+            "active_clients":           len(active_clients),
+            "client_hardware":          len(client_hardware),
+            "hardware_with_country":    sum(1 for hw in client_hardware.values() if hw.get("country")),
+            "user_countries_persisted": len(user_countries),
+        },
+        "sample_hardware": [
+            {"ck": ck[:40], "country": hw.get("country"),
+             "age_s": int(now - hw.get("last_seen", now))}
+            for ck, hw in list(client_hardware.items())[:10]
+        ],
+    }
+
+
+@app.post("/api/admin/test_country")
+def admin_test_country(request: Request = None, secret: str = "", client_key: str = "", country: str = ""):
+    """Inject a fake country for a fake client — proves the map works."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    cc = (country or "").upper()
+    if len(cc) != 2: raise HTTPException(400, "country must be 2 letters")
+    if not client_key: raise HTTPException(400, "client_key required")
+    hw = client_hardware.setdefault(client_key, {})
+    hw["country"] = cc
+    hw["last_seen"] = time.time()
+    active_clients[client_key] = time.time()
+    _record_user_country(client_key, cc, "0.0.0.0")
+    return {"ok": True, "client_key": client_key, "country": cc}
+
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+    allow_methods=["*"], allow_headers=["*"],
+    expose_headers=["X-Task-Id", "X-Shard-Id", "X-Chunk-Idx", "X-Global-Step",
+                    "X-Model-Size", "X-Quantized", "X-Round", "X-Status",
+                    "X-Pool-Id", "X-Pool-Fill"],
+)
+
+def _task_alive_for(task_id: str, client_key: str) -> bool:
+    meta = db["tasks"].get(task_id)
+    if not meta or meta.get("round") != round_state["current_round"]: return False
+    with pool_lock:
+        pool = pools.get(meta.get("poolId"))
+        return bool(pool) and pool["status"] == "training" and client_key in pool["clients"]
+
+@app.get("/fl/heartbeat")
+def heartbeat(request: Request, taskId: Optional[str] = None):
+    if _banned_reason(request):
+        return Response(content='{"status":"blocked"}', media_type="application/json")
+    client_key = get_client_key(request)
+    active_clients[client_key] = time.time()
+    if client_key in client_hardware:
+        client_hardware[client_key]["last_seen"] = time.time()
+    if not taskId:
+        return Response(content='{"status":"ok"}', media_type="application/json")
+    task = "active" if _task_alive_for(taskId, client_key) else "gone"
+    return Response(content=json.dumps({"status": "ok", "task": task}), media_type="application/json")
+
+@app.get("/fl/round_status")
+def get_round_status(request: Request):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    client_key = get_client_key(request)
+    active_clients[client_key] = time.time()
+    # Aggregation holds shard_lock for minutes; known clients must not queue behind it on every poll.
+    if client_key not in round_state["participating_clients"]:
+        with shard_lock:
+            if client_key not in round_state["participating_clients"]:
+                round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False, "ultimatum_sent": False}
+                _persist_round_state()
+    in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
+    round_elapsed_hours = (time.time() - round_state["round_start_time"]) / 3600
+    time_left = round_state["round_duration_hours"] - round_elapsed_hours
+    client_max_round = round_state["round_duration_hours"] if time_left < 0.25 else round_elapsed_hours + ROUND_CONFIG["TARGET_SUBMISSION_HOURS"]
+    with pool_lock:
+        mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
+            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
+            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+            "readyPools": len(ready_pools)}
+    return {"current_round": round_state["current_round"], "round_elapsed_hours": round_elapsed_hours,
+        "max_round_hours": client_max_round, "round_duration_hours": round_state["round_duration_hours"],
+        "clients_in_round": len(round_state["participating_clients"]),
+        "submitted_clients": sum(1 for c in round_state["participating_clients"].values() if c["submitted"]),
+        "in_cooldown": in_cooldown, "global_step": global_step,
+        "next_round_ready": not in_cooldown and round_state["last_aggregation_time"] > 0,
+        "is_aggregating": round_state.get("is_aggregating", False),
+        "force_end_at": round_state.get("force_end_at"),
+        "hfDirectDownloads": bool(_build_hf_weights_metadata("bf16")),
+        "cohortSize": MATCHMAKING["POOL_SIZE"], "maxCohortSize": MATCHMAKING["POOL_SIZE"],
+        "matchmaking": mm, "controlPlane": dict(CONTROL_PLANE),
+        "objectiveGate": objective_gate_state(), "anchor": anchor_state_now()}
+
+@app.get("/fl/task")
+def get_task(request: Request, format: str = "bf16", skip_weights: bool = False):
+    if round_state.get("is_aggregating", False):
+        return Response(content=json.dumps({"status": "wait", "message": "Server aggregating"}).encode(),
+                        media_type="application/json", headers={"X-Status": "wait"})
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None: return _gate
+    client_ip = get_client_ip(request)
+    client_key = get_client_key(request)
+    _capture_client_key(client_key, request)
+    active_clients[client_key] = time.time()
+    client_hardware[client_key] = {
+        "backend":  (request.headers.get("X-Client-Backend")    or "").upper(),
+        "bs":        int(request.headers.get("X-Client-Batch-Size") or 0),
+        # Declared at startup; an OOM downscale lowers "bs" but not this, so a
+        # volunteer that runs out of VRAM keeps one identity for its whole life.
+        "bs_declared": int(request.headers.get("X-Client-Batch-Size-Declared") or 0),
+        "oom_downscales": int(request.headers.get("X-Client-Oom-Downscales") or 0),
+        "vram_gb":   float(request.headers.get("X-Client-Vram-Gb")   or 0.0),
+        "gpu":       request.headers.get("X-Client-Gpu-Name")      or "",
+        "autocast": (request.headers.get("X-Client-Autocast")   or "any").lower(),
+        "optim":    (request.headers.get("X-Client-Optim")      or "any").lower(),
+        # NEW in v2.7: pool-wide optimizer is decided by weakest-link capability
+        "optim_can_fp32": _parse_bool_header(request.headers.get("X-Client-Optim-Can-Fp32")),
+        "optim_can_8bit": _parse_bool_header(request.headers.get("X-Client-Optim-Can-8bit")),
+        # NEW (v2.6): prefer client header; infer from GPU name when absent
+        "compute_cap": ((request.headers.get("X-Client-Compute-Cap") or "").lower().strip()
+                        or _infer_compute_cap(
+                            request.headers.get("X-Client-Gpu-Name") or "",
+                            request.headers.get("X-Client-Backend") or "")),
+        "client_ip": client_ip,             # ← NEW: used by same-actor pool check
+        "engram": request.headers.get("X-Client-Engram", "1") != "0",
+        "last_seen": time.time(),
+    }
+    hw = client_hardware[client_key]
+    # ── Force fp32 for legacy/divergent archs ──
+    if _force_fp32_arch(hw.get("gpu") or ""):
+        native_ac = hw["autocast"]
+        hw["autocast"] = "fp32"
+        log.info(f"⚙️ {client_key}: forcing fp32 (gpu='{hw['gpu'] or '?'}', arch={_gpu_arch_class(hw['gpu'])}, was={native_ac})")
+    log.info(f"📡 /fl/task from {client_key} ({client_ip}) "
+             f"backend={hw['backend']} bs={hw['bs']} vram={hw['vram_gb']:.1f}GB "
+             f"autocast={hw['autocast']} optim={hw['optim']} "
+             f"arch={_gpu_arch_class(hw['gpu'])} card={_gpu_card_class(hw['gpu'])}")
+    if _free_disk_bytes() < HARDEN["MIN_FREE_DISK_TASK_BYTES"]:
+        return Response(content=json.dumps({"status": "wait", "message": "Server storage full"}).encode(),
+                        media_type="application/json", headers={"X-Status": "wait"})
+    in_cooldown = (time.time() - round_state["last_aggregation_time"]) < ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"]
+    if in_cooldown:
+        wait_time = int(ROUND_CONFIG["AGGREGATION_COOLDOWN_SEC"] - (time.time() - round_state["last_aggregation_time"]))
+        return Response(content=json.dumps({"status": "wait", "message": f"Aggregating, wait {wait_time}s"}).encode(),
+                        media_type="application/json", headers={"X-Status": "wait"})
+    if _is_power_client(client_key):
+        with pool_lock:      # atomic: nobody can slip into the pool between creation and solo activation
+            pool = _power_solo_start(client_key, _matchmake(client_key, power=True))
+    else:
+        pool = _matchmake(client_key)
+    if pool["status"] == "forming":
+        return Response(
+            content=json.dumps({"status": "wait",
+                "message": f"Matching pool ({len(pool['clients'])}/{MATCHMAKING['POOL_SIZE']})",
+                "poolId": pool["pool_id"], "poolFill": len(pool["clients"]),
+                "poolSize": MATCHMAKING["POOL_SIZE"]}).encode(),
+            media_type="application/json",
+            headers={"X-Status": "wait", "X-Pool-Id": pool["pool_id"], "X-Pool-Fill": str(len(pool["clients"]))})
+    task_id = pool["task_id"]
+    _issue_ticket(client_key, task_id)
+    metadata = _build_task_payload(pool, client_key)
+    with shard_lock:
+        entry = round_state["participating_clients"].get(client_key)
+        if entry is None:
+            round_state["participating_clients"][client_key] = {"joined": time.time(), "submitted": False,
+                "ultimatum_sent": False, "poolId": pool["pool_id"]}
+            _persist_round_state()
+        else:
+            entry["ultimatum_sent"] = False
+            entry["poolId"] = pool["pool_id"]
+    headers = {"X-Task-Id": task_id, "X-Round": str(round_state["current_round"]),
+        "X-Global-Step": str(global_step), "X-Pool-Id": pool["pool_id"]}
+    if skip_weights: return JSONResponse(metadata, headers=headers)
+    return StreamingResponse(_stream_task_weights(metadata, format),
+        media_type="application/octet-stream", headers=headers)
+
+@app.put("/fl/object/{key:path}")
+async def object_put(request: Request, key: str, exp: int, sha256: str, sig: str):
+    """Local reference backend for presigned object PUTs.
+
+    Production deployments point ``CROWDGPT_OBJECT_URL_BASE`` at S3/R2 and this
+    route is never used; the orchestrator then sees only the grant metadata.
+    """
+    if OBJECT_STORE is None:
+        raise HTTPException(404, "Object store disabled")
+    if not OBJECT_STORE.verify(key, exp, sha256, sig):
+        raise HTTPException(403, {"reason": "bad_or_expired_grant"})
+    tmp = WORK_TMP / f"obj_{uuid.uuid4().hex}.part"
+    total = 0
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_TOTAL_UPLOAD_BYTES:
+                    raise HTTPException(413, "Object too large")
+                f.write(chunk)
+        if total == 0: raise HTTPException(400, "Empty object")
+        result = await run_in_threadpool(OBJECT_STORE.commit_file, key, tmp, expected_sha256=sha256)
+        return {"ok": True, **result}
+    except ValueError as e:
+        raise HTTPException(400, {"reason": str(e)})
+    finally:
+        try:
+            if tmp.exists(): tmp.unlink()
+        except OSError: pass
+
+@app.post("/fl/submit")
+async def submit_delta(request: Request):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None: return _gate
+    if round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
+    client_ip = get_client_ip(request)
+    client_key = get_client_key(request)
+    _capture_client_key(client_key, request)
+    active_clients[client_key] = time.time()
+    _check_upload_capacity()
+    temp_compressed = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin.gz") as tmp_file:
+            temp_compressed = tmp_file.name
+        size = 0
+        try:
+            with open(temp_compressed, 'wb') as f:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_DIRECT_BODY_BYTES:
+                        raise HTTPException(status_code=413, detail="Too large; use /fl/submit/init")
+                    f.write(chunk)
+        except ClientDisconnect:
+            raise HTTPException(status_code=499, detail="Client disconnected during upload")
+        if size == 0: raise HTTPException(status_code=400, detail="Empty upload")
+        return await run_in_threadpool(_guarded_process, temp_compressed, client_ip, client_key, request, None)
+    finally:
+        if temp_compressed and os.path.exists(temp_compressed):
+            try: os.unlink(temp_compressed)
+            except Exception: pass
+
+@app.post("/fl/submit/init")
+async def submit_init(request: Request):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    _gate = _version_gate(request)
+    if _gate is not None: return _gate
+    if round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Server aggregating", headers={"Retry-After": "120"})
+    client_ip = get_client_ip(request)
+    client_key = get_client_key(request)
+    _capture_client_key(client_key, request)
+    active_clients[client_key] = time.time()
+    _check_upload_capacity()
+    try: data = await request.json()
+    except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before init body")
+    except Exception: raise HTTPException(status_code=400, detail="Invalid JSON")
+    # Validation takes pool_lock and uploads_lock (threading locks); keep them off the event loop.
+    return await run_in_threadpool(_init_upload, request, data, client_ip, client_key)
+
+def _init_upload(request: Request, data: dict, client_ip: str, client_key: str):
+    required = ["taskId", "totalBytes", "chunkSize", "chunks", "checksum", "weightFormat", "hasEngram", "engramSparseCount"]
+    for k in required:
+        if k not in data: raise HTTPException(status_code=400, detail=f"Missing field: {k}")
+    task_id = str(data["taskId"])
+    if task_id not in db["tasks"]: raise HTTPException(status_code=404, detail="Task expired")
+
+    # NEW: fail fast if the submitter is not a member of the task's pool.
+    # Without this, an attacker holding one slot could use submit_init to
+    # start uploading deltas from other identities. Fail here (before any
+    # chunks are accepted) rather than at finalize time, so the attack
+    # never wastes server disk or bandwidth.
+    _task_meta = db["tasks"][task_id]
+    with pool_lock:
+        _pool = pools.get(_task_meta.get("poolId"))
+        if not _pool or _pool["status"] != "training" or client_key not in _pool["clients"]:
+            log.warning(f"🚫 {client_key}: submit_init for {task_id} rejected — not a pool member")
+            raise HTTPException(status_code=403, detail="Not a member of this pool")
+    try:
+        total_bytes = int(data["totalBytes"]); chunk_size = int(data["chunkSize"])
+        chunks = int(data["chunks"]); engram_sparse_count = int(data.get("engramSparseCount", 0) or 0)
+    except Exception: raise HTTPException(status_code=400, detail="Invalid numeric init fields")
+    if total_bytes <= 0 or total_bytes > MAX_TOTAL_UPLOAD_BYTES: raise HTTPException(400, "Invalid totalBytes")
+    if chunk_size <= 0 or chunk_size > MAX_CHUNK_BYTES: raise HTTPException(400, f"Invalid chunkSize")
+    if chunks <= 0 or chunks > MAX_CHUNKS: raise HTTPException(400, f"Invalid chunks")
+    if (chunks - 1) * chunk_size >= total_bytes or chunks * chunk_size < total_bytes:
+        raise HTTPException(400, "Inconsistent chunks/chunkSize/totalBytes")
+    checksum = str(data["checksum"]).lower()
+    if len(checksum) != 64 or not all(c in "0123456789abcdef" for c in checksum):
+        raise HTTPException(400, "Invalid checksum")
+    fmt = str(data.get("weightFormat", "bf16"))
+    if fmt not in ("bf16", "fp16", "fp8", "fp32"): raise HTTPException(400, f"Unsupported format: {fmt}")
+    has_engram = bool(data.get("hasEngram", False))
+    if engram_sparse_count < 0 or engram_sparse_count > ENG_NUM_BUCKETS: raise HTTPException(400, "Invalid engramSparseCount")
+    _check_upload_admission(total_bytes)
+    auth_user = get_current_user(request)
+    upload_id = uuid.uuid4().hex
+    up_dir = UPLOAD_DIR / upload_id
+    up_dir.mkdir(parents=True, exist_ok=True)
+    meta = {"taskId": task_id, "totalBytes": total_bytes, "chunkSize": chunk_size, "chunks": chunks,
+        "checksum": checksum, "weightFormat": fmt, "hasEngram": has_engram,
+        "engramSparseCount": engram_sparse_count, "loss": data.get("loss"),
+        "localSteps": data.get("localSteps"), "tokensProcessed": data.get("tokensProcessed"),
+        "optimizerSteps": data.get("optimizerSteps"), "accum": data.get("accum"),
+        "loraRank": data.get("loraRank"), "isDelta": data.get("isDelta", True),
+        "crossCheckUsed": data.get("crossCheckUsed", False),
+        "actualSeed": data.get("actualSeed"), "actualSteps": data.get("actualSteps"),
+        "actualBatchSize": data.get("actualBatchSize"),
+        "actualOptimizer": data.get("actualOptimizer"),
+        "paradigm": data.get("paradigm") or "backprop",
+        "dilocoInner": data.get("dilocoInner") or 0,
+        "ticketId": data.get("ticketId"),
+        "checksum": checksum,
+        "receipt": data.get("receipt"),
+        "receiptSig": data.get("receiptSig"),
+        "clientPubkey": data.get("clientPubkey") or request.headers.get("X-Client-Pubkey")}
+    with uploads_lock:
+        _active_uploads[upload_id] = {"dir": up_dir, "created": time.time(), "last_activity": time.time(),
+            "status": "open", "client_key": client_key, "client_ip": client_ip,
+            "user_uuid": auth_user["uuid"] if auth_user else None,
+            "chunks": chunks, "chunk_size": chunk_size, "total_bytes": total_bytes,
+            "checksum": checksum, "meta": meta, "received": set(),
+            "chunk_sizes": {}, "bytes_received": 0}
+    if ORCH is not None:
+        try:
+            ORCH.submission.begin_upload(client_key, upload_id=upload_id,
+                expected_bytes=total_bytes, chunk_size=chunk_size, chunks=chunks,
+                ticket_id=data.get("ticketId"), content_sha256=checksum,
+                ttl_s=UPLOAD_TTL_SECONDS)
+        except Exception as e:
+            log.warning(f"⚠️ upload persist failed: {e}")
+    response = {"uploadId": upload_id, "chunkSize": chunk_size, "chunks": chunks,
+                "totalBytes": total_bytes}
+    if OBJECT_STORE is not None:
+        try:
+            key = f"deltas/r{round_state['current_round']}/{client_key.replace(':', '_')}/{upload_id}.bin"
+            response["object"] = OBJECT_STORE.grant_put(
+                key, checksum, expires_s=UPLOAD_TTL_SECONDS).as_dict()
+            with uploads_lock:
+                _active_uploads[upload_id]["object_key"] = key
+        except Exception as e:
+            log.warning(f"⚠️ object grant failed: {e}")
+    return response
+
+@app.post("/fl/submit/chunk")
+async def submit_chunk(request: Request, uploadId: str, index: int):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    if not _valid_upload_id(uploadId): raise HTTPException(400, "Invalid uploadId")
+    with uploads_lock:
+        up = _active_uploads.get(uploadId)
+        if not up: raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+        if index < 0 or index >= up["chunks"]: raise HTTPException(400, "Chunk out of range")
+        cur_user = get_current_user(request)
+        if up.get("user_uuid") is not None:
+            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
+        else:
+            if up.get("client_key") and get_client_key(request) != up["client_key"]:
+                raise HTTPException(403, "Owner mismatch")
+        up_dir = up["dir"]; up["last_activity"] = time.time()
+        chunk_limit = up["chunk_size"]
+    part_tmp = up_dir / f"part_{index:06d}.tmp"
+    part_final = up_dir / f"part_{index:06d}.bin"
+    h = hashlib.sha256(); size = 0
+    try:
+        with open(part_tmp, 'wb') as f:
+            try:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > chunk_limit: raise HTTPException(413, "Chunk larger than declared chunkSize")
+                    f.write(chunk); h.update(chunk)
+            except ClientDisconnect:
+                raise HTTPException(status_code=499, detail="Client disconnected during chunk upload")
+        if size == 0: raise HTTPException(400, "Empty chunk")
+        expected_sha = request.headers.get("X-Chunk-Sha256")
+        if expected_sha and expected_sha.lower() != h.hexdigest():
+            raise HTTPException(400, "Checksum mismatch")
+        try:
+            os.replace(part_tmp, part_final)
+        except FileNotFoundError:
+            # Concurrent retry for the same (uploadId, index) already won the race
+            # and renamed the file. If the resulting .bin looks right, treat this
+            # request as a successful duplicate instead of a 500.
+            if not (part_final.exists() and part_final.stat().st_size == size):
+                raise
+            with uploads_lock:
+                up = _active_uploads.get(uploadId)
+                if up:
+                    old = up["chunk_sizes"].get(index, 0)
+                    up["chunk_sizes"][index] = size
+                    up["bytes_received"] = up["bytes_received"] - old + size
+                    up["received"].add(index)
+                    up["last_activity"] = time.time()
+            return {"ok": True, "index": index, "size": size, "duplicate": True,
+                    "receivedChunks": len(up["received"]) if up else 0,
+                    "totalChunks": up["chunks"] if up else 0}
+        with uploads_lock:
+            up = _active_uploads.get(uploadId)
+            if not up: raise HTTPException(404, "Unknown uploadId")
+            old = up["chunk_sizes"].get(index, 0)
+            if up["bytes_received"] - old + size > up["total_bytes"]:
+                part_final.unlink(missing_ok=True)
+                raise HTTPException(413, "Upload larger than declared totalBytes")
+            up["chunk_sizes"][index] = size
+            up["bytes_received"] = up["bytes_received"] - old + size
+            up["received"].add(index); up["last_activity"] = time.time()
+        if ORCH is not None:
+            try: ORCH.submission.mark_chunk(uploadId, index, size=size)
+            except Exception as e: log.warning(f"⚠️ chunk persist failed: {e}")
+        return {"ok": True, "index": index, "size": size,
+                "receivedChunks": len(up["received"]), "totalChunks": up["chunks"]}
+    finally:
+        try:
+            if part_tmp.exists(): part_tmp.unlink()
+        except Exception: pass
+
+@app.post("/fl/submit/finalize")
+async def submit_finalize(request: Request):
+    _reason = _banned_reason(request)
+    if _reason: raise HTTPException(status_code=403, detail=_reason)
+    if round_state.get("is_aggregating", False):
+        raise HTTPException(status_code=503, detail="Round ended; retry next round", headers={"Retry-After": "120"})
+    try: data = await request.json()
+    except ClientDisconnect: raise HTTPException(status_code=499, detail="Client disconnected before finalize body")
+    except Exception: raise HTTPException(400, "Invalid JSON")
+    upload_id = data.get("uploadId")
+    if not _valid_upload_id(upload_id): raise HTTPException(400, "Invalid uploadId")
+    # Assembling and hashing the upload reads up to several GB; do it in a worker thread.
+    return await run_in_threadpool(_finalize_upload, request, data, upload_id)
+
+def _finalize_upload(request: Request, data: dict, upload_id: str):
+    if ORCH is not None:
+        _replay = ORCH.submission.get_upload_result(upload_id, client_key=get_client_key(request))
+        if _replay is not None:
+            log.info(f"♻️ replaying finalized upload {upload_id}")
+            return JSONResponse(_replay)
+    if data.get("objectKey") and OBJECT_STORE is not None:
+        with uploads_lock:
+            up = _active_uploads.get(upload_id)
+        if not up: raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+        cur_user = get_current_user(request)
+        if up.get("user_uuid") is not None:
+            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
+        else:
+            if up.get("client_key") and get_client_key(request) != up["client_key"]:
+                raise HTTPException(403, "Owner mismatch")
+        object_key = up.get("object_key")
+        if not object_key or data["objectKey"] != object_key:
+            raise HTTPException(400, {"reason": "object_key_mismatch"})
+        expected = str(up.get("checksum") or "").lower()
+        if len(expected) != 64:
+            raise HTTPException(400, {"reason": "object_hash_missing"})
+        if not OBJECT_STORE.verify_file(str(object_key), expected):
+            raise HTTPException(400, {"reason": "object_hash_mismatch"})
+        client_ip = get_client_ip(request)
+        client_key = up.get("client_key") or get_client_key(request)
+        up["status"] = "finalizing"; up["last_activity"] = time.time()
+        try:
+            result = _guarded_process(str(OBJECT_STORE.path_for(str(object_key))),
+                                             client_ip, client_key, request, up["meta"])
+            if ORCH is not None:
+                try: ORCH.submission.complete_upload(upload_id, result)
+                except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
+            OBJECT_STORE.delete(str(object_key))
+            with uploads_lock:
+                _active_uploads.pop(upload_id, None)
+            try: shutil.rmtree(up["dir"], ignore_errors=True)
+            except Exception: pass
+            return result
+        finally:
+            with uploads_lock:
+                current = _active_uploads.get(upload_id)
+                if current and current.get("status") == "finalizing":
+                    current["status"] = "open"
+    with uploads_lock:
+        up = _active_uploads.get(upload_id)
+        if not up: raise HTTPException(404, "Unknown uploadId")
+        if up.get("status") != "open": raise HTTPException(409, "Upload not open")
+        cur_user = get_current_user(request)
+        if up.get("user_uuid") is not None:
+            if not cur_user or cur_user["uuid"] != up["user_uuid"]: raise HTTPException(403, "Owner mismatch")
+        else:
+            if up.get("client_key") and get_client_key(request) != up["client_key"]:
+                raise HTTPException(403, "Owner mismatch")
+        if len(up["received"]) != up["chunks"]: raise HTTPException(400, "Missing chunks")
+        up["status"] = "finalizing"; up["last_activity"] = time.time()
+    client_ip = get_client_ip(request)
+    client_key = up.get("client_key") or get_client_key(request)
+    compressed_path = UPLOAD_DIR / f"{upload_id}_compressed.bin.gz"
+    completed = False
+    try:
+        h = hashlib.sha256(); total = 0
+        with open(compressed_path, 'wb') as out:
+            for i in range(up["chunks"]):
+                part = up["dir"] / f"part_{i:06d}.bin"
+                if not part.exists(): raise HTTPException(400, f"Missing chunk {i}")
+                with open(part, 'rb') as inp:
+                    while True:
+                        b = inp.read(4 * 1024 * 1024)
+                        if not b: break
+                        total += len(b)
+                        if total > up["total_bytes"]: raise HTTPException(400, "Too large")
+                        out.write(b); h.update(b)
+        if total != up["total_bytes"]: raise HTTPException(400, "Size mismatch")
+        if h.hexdigest() != up["checksum"]: raise HTTPException(400, "Checksum mismatch")
+        result = _guarded_process(str(compressed_path), client_ip, client_key, request, up["meta"])
+        completed = True
+        if ORCH is not None:
+            try: ORCH.submission.complete_upload(upload_id, result)
+            except Exception as e: log.warning(f"⚠️ finalize result persist failed: {e}")
+        return result
+    except HTTPException: raise
+    except Exception as e:
+        log.error(f"❌ Finalize failed: {e}")
+        import traceback; traceback.print_exc()
+        raise HTTPException(400, f"Finalize failed: {e}")
+    finally:
+        try:
+            if os.path.exists(compressed_path): os.unlink(compressed_path)
+        except Exception: pass
+        with uploads_lock:
+            up2 = _active_uploads.get(upload_id)
+            if up2:
+                if completed:
+                    try: shutil.rmtree(up2["dir"], ignore_errors=True)
+                    except Exception: pass
+                    del _active_uploads[upload_id]
+                else:
+                    up2["status"] = "open"; up2["last_activity"] = time.time()
+
+# ============ AUTH ROUTES ============
+@app.post("/auth/register")
+async def register(request: Request):
+    client_ip = get_client_ip(request)
+    if not _rate_limit_auth(client_ip, _register_attempts, 3, 3600):
+        log.warning(f"🚫 Rate-limited registration from {client_ip}")
+        raise HTTPException(429, "Too many registrations from this IP; try again later")
+    try: data = await request.json()
+    except ClientDisconnect: raise HTTPException(499, "Client disconnected")
+    except Exception: raise HTTPException(400, "Invalid JSON")
+    # Password hashing and the users.json rewrite are slow; keep them off the event loop.
+    return await run_in_threadpool(_register_user, data)
+
+def _register_user(data: dict):
+    username = data.get("username", "").strip(); email = data.get("email", "").strip()
+    password = data.get("password", "")
+    if not username or not (3 <= len(username) <= 20): raise HTTPException(400, "Username 3-20 chars")
+    if not username.replace("_", "").replace("-", "").isalnum(): raise HTTPException(400, "Invalid chars")
+    if contains_bad_word(username): raise HTTPException(400, "Prohibited words")
+    if not email or "@" not in email: raise HTTPException(400, "Invalid email")
+    if not password or len(password) < 6: raise HTTPException(400, "Password too short")
+    salt = secrets.token_hex(16); password_hash = hash_password(password, salt)
+    with users_lock:
+        for u in users_db["users"].values():
+            if u["username_lower"] == username.lower():
+                if _is_user_banned(u["uuid"]): raise HTTPException(403, "Username belongs to a suspended account")
+                raise HTTPException(400, "Username taken")
+            if u.get("email", "").lower() == email.lower(): raise HTTPException(400, "Email registered")
+        user_uuid = str(uuid.uuid4()); token = generate_token()
+        users_db["users"][user_uuid] = {
+            "uuid": user_uuid, "username": username, "username_lower": username.lower(),
+            "email": email, "password_hash": password_hash, "salt": salt,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "stats": {"contributions": 0, "totalTokens": 0, "totalSteps": 0, "byzantine_flags": 0}}
+        users_db["tokens"][token] = user_uuid
+        save_users_db()
+        log.info(f"✅ Registered {username}")
+    return {"token": token, "uuid": user_uuid, "username": username}
+
+@app.post("/auth/login")
+async def auth_login(request: Request):
+    client_ip = get_client_ip(request)
+    if not _rate_limit_auth(client_ip, _login_attempts, 20, 600):
+        log.warning(f"🚫 Rate-limited login from {client_ip}")
+        raise HTTPException(429, "Too many login attempts; try again later")
+    try: data = await request.json()
+    except ClientDisconnect: raise HTTPException(499, "Client disconnected")
+    except Exception: raise HTTPException(400, "Invalid JSON")
+    return await run_in_threadpool(_login_user, data)
+
+def _login_user(data: dict):
+    username = data.get("username", "").strip(); password = data.get("password", "")
+    with users_lock:
+        user = next((u for u in users_db["users"].values() if u["username_lower"] == username.lower()), None)
+    if not user: raise HTTPException(401, "Invalid credentials")
+    if _is_user_banned(user["uuid"]): raise HTTPException(403, "Account suspended")
+    if not secrets.compare_digest(hash_password(password, user["salt"]), user["password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    with users_lock:
+        token = generate_token(); users_db["tokens"][token] = user["uuid"]; save_users_db()
+        log.info(f"✅ Login {username}")
+    return {"token": token, "uuid": user["uuid"], "username": user["username"]}
+
+@app.get("/auth/me")
+def auth_me(request: Request):
+    user = get_current_user(request)
+    if not user: raise HTTPException(401, "Invalid or expired token")
+    return {"uuid": user["uuid"], "username": user["username"], "email": user.get("email"),
+            "stats": user["stats"], "trustScore": compute_trust_score(user["stats"]),
+            "globalRank": compute_global_rank(user["uuid"])}
+
+# ============ ADMIN ROUTES ============
+@app.get("/audit")
+def audit_page():
+    return HTMLResponse("""<!doctype html><html><head><meta charset="utf-8">
+<title>CrowdGPT audit</title><style>body{font:14px system-ui;max-width:1100px;margin:2rem auto}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:.35rem;text-align:left}
+code{font-size:12px}</style></head><body>
+<h1>CrowdGPT audit</h1><p>Append-only signed round records. Reported, checked and held-out values are never merged.</p>
+<p id="chain"></p><table><thead><tr><th>round</th><th>leader</th><th>record hash</th><th>weights</th><th>bytes</th></tr></thead>
+<tbody id="rows"></tbody></table>
+<script>
+async function main(){
+ const r=await fetch('/api/audit/rounds').then(x=>x.json());
+ const c=await fetch('/api/audit/chain').then(x=>x.json());
+ document.getElementById('chain').textContent=`chain ok=${c.ok} rounds=${c.rounds} broken=${JSON.stringify(c.broken)}`;
+ const tb=document.getElementById('rows');
+ for(const item of r.rounds){
+  const rec=item.record, tr=document.createElement('tr');
+  tr.innerHTML=`<td>${rec.round}</td><td><code>${rec.leader}</code></td>`+
+   `<td><code>${(rec.certificate&&rec.certificate[0]?rec.certificate[0].sig:'').slice(0,16)}…</code></td>`+
+   `<td><code>${rec.aggregate_weights.slice(0,16)}…</code></td>`+
+   `<td>${rec.bytes.down}/${rec.bytes.up}</td>`;
+  tb.appendChild(tr);
+ }
+}
+main();
+</script></body></html>""", media_type="text/html")
+
+@app.get("/api/audit/rounds")
+def audit_rounds():
+    if ORCH is None: return {"rounds": []}
+    return {"rounds": ORCH.audit.rounds()}
+
+@app.get("/api/audit/checkpoint")
+def audit_checkpoint(upto: int | None = None):
+    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
+    return ORCH.audit.checkpoint(upto)
+
+@app.get("/api/audit/proof")
+def audit_proof(round: int):
+    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
+    try: return ORCH.audit.inclusion(round)
+    except KeyError: raise HTTPException(404, f"round {round} not published")
+
+@app.get("/api/audit/chain")
+def audit_chain():
+    if ORCH is None: return {"rounds": 0, "broken": [], "ok": True}
+    return ORCH.audit.verify_chain()
+
+@app.get("/api/node")
+def get_node():
+    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
+    nodes = NodeRegistry(ORCH.store).active()
+    return {"nodes": [n.record for n in nodes]}
+
+@app.get("/api/nodes")
+def get_nodes():
+    return get_node()
+
+@app.get("/api/checkpoints")
+def list_checkpoints(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    checkpoints = []
+    for f in CHECKPOINT_DIR.iterdir():
+        if f.name.startswith("model_step_") and f.suffix == ".bin":
+            try: checkpoints.append({"step": int(f.stem.split("_")[2]), "size": f.stat().st_size, "mtime": f.stat().st_mtime})
+            except Exception: continue
+    return {"current_step": global_step, "checkpoints": sorted(checkpoints, key=lambda x: x["step"], reverse=True)}
+
+@app.get("/api/admin/clients")
+def admin_list_clients(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    now = time.time()
+    with pool_lock:
+        client_to_pool = {}
+        for pool in pools.values():
+            for c in pool["clients"]:
+                client_to_pool[c] = {"poolId": pool["pool_id"], "status": pool["status"],
+                    "poolSize": len(pool["clients"]), "chunk": pool["chunk_idx"],
+                    "ageS": int(now - pool["created_at"])}
+        clients = []
+        for ck, last_seen in sorted(active_clients.items(), key=lambda x: -x[1]):
+            age = now - last_seen
+            if age > FL_CONFIG["IP_TIMEOUT_S"]: continue
+            hw = client_hardware.get(ck, {})
+            clients.append({"clientKey": ck, "lastSeenS": int(age),
+                "hardware": {"backend": hw.get("backend", "?"), "bs": hw.get("bs", 0),
+                    "vram_gb": hw.get("vram_gb", 0.0), "gpu": hw.get("gpu", ""),
+                    "autocast": hw.get("autocast", "any"), "optim": hw.get("optim", "any"),
+                    "arch": _gpu_arch_class(hw.get("gpu") or ""),
+                    "card": _gpu_card_class(hw.get("gpu") or ""),
+                    "force_fp32": _force_fp32_arch(hw.get("gpu") or "")},
+                "power": _is_power_client(ck),
+                "pool": client_to_pool.get(ck)})
+    return {"now": datetime.now(timezone.utc).isoformat(), "activeClients": len(clients),
+        "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
+        "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+        "clients": clients}
+
+@app.get("/api/chunk_state")
+def chunk_state(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with pool_lock:
+        pool_snapshot = [{"poolId": p["pool_id"], "status": p["status"], "clients": list(p["clients"]),
+            "chunkIdx": p["chunk_idx"], "deltas": len(p["deltas"]),
+            "ageS": int(time.time() - p["created_at"]),
+            "targetAutocast": p.get("target_autocast"),
+            "targetOptimizer": p.get("target_optimizer")}
+            for p in pools.values()]
+        ready_count = len(ready_pools)
+    return {"epoch": data_position["epoch"], "permutationPos": data_position["permutationPos"],
+        "permutationLength": len(data_position["permutation"]),
+        "currentChunkIdx": data_position["currentChunkIdx"],
+        "consumedThroughPos": data_position.get("consumed_through_pos", -1),
+        "currentShard": {"chunkIdx": current_data_shard["chunkIdx"], "round": current_data_shard.get("round"),
+            "consumed": current_data_shard.get("consumed", False), "shardId": current_data_shard["shardId"],
+            "assignedClients": list(current_data_shard.get("assignedClients", []))},
+        "currentRound": round_state["current_round"], "globalStep": global_step,
+        "totalChunks": dataset_info["totalChunks"],
+        "validChunkRange": [min(dataset_info["validChunkIndices"]), max(dataset_info["validChunkIndices"])]
+                           if dataset_info["validChunkIndices"] else None,
+        "force_end_at": round_state.get("force_end_at"),
+        "is_aggregating": round_state.get("is_aggregating", False),
+        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
+            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+        "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
+            "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
+            "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
+            "activePools": pool_snapshot, "readyPoolCount": ready_count},
+        "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "clientHardware": {k: v for k, v in client_hardware.items()
+                           if k in current_data_shard.get("assignedClients", [])}}
+
+@app.post("/api/admin/dissolve_pool")
+def admin_dissolve_pool(request: Request = None, secret: str = "", pool_id: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not pool_id: raise HTTPException(400, "pool_id required")
+    with pool_lock:
+        pool = pools.pop(pool_id, None)
+        if not pool: raise HTTPException(404, "Pool not found")
+        freed = []
+        for c in pool.get("clients", []):
+            if client_pool_map.get(c) == pool_id:
+                client_pool_map.pop(c, None)
+                freed.append(c)
+        for p in pool.get("deltas", {}).values():
+            try: os.remove(p)
+            except Exception: pass
+        _persist_pool_removed(pool_id)
+    log.warning(f"🔧 Admin dissolved pool {pool_id} ({len(freed)} clients freed)")
+    return {"status": "dissolved", "pool_id": pool_id, "clients_freed": freed}
+
+@app.post("/api/admin/reload")
+def reload_checkpoint(request: Request = None, step: int = -1, secret: str = ""):
+    global global_weights, global_engram_weights, global_step
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    # Admin routes run in the threadpool, so a reload could otherwise swap the weights in the middle of a merge.
+    with shard_lock:
+        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+        if step == -1: load_global_state(); load_model_weights(); load_engram_weights()
+        else:
+            cp_file = CHECKPOINT_DIR / f"model_step_{step}.bin"
+            if not cp_file.exists(): raise HTTPException(404, "Not found")
+            buf = np.fromfile(cp_file, dtype=np.float32)
+            if len(buf) != MODEL_SIZE: raise HTTPException(400, "Size mismatch")
+            global_weights = torch.from_numpy(buf.copy())
+            cp_eng_file = CHECKPOINT_DIR / f"engram_step_{step}.bin"
+            if cp_eng_file.exists():
+                buf_eng = np.fromfile(cp_eng_file, dtype=np.float32)
+                if len(buf_eng) == ENG_PARAMS: global_engram_weights = torch.from_numpy(buf_eng.copy())
+            global_step = step
+        _OUTER.update(grad=None, rounds=0)  # momentum from the replaced weights would push the reloaded ones
+        loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None}); _save_loss_state()
+        save_latest_checkpoint()
+    sync_huggingface_state(); update_and_save_status(push_hf=True)
+    return {"status": "reloaded", "step": global_step}
+
+@app.post("/api/admin/push_hf")
+def force_hf_push(request: Request = None, secret: str = ""):
+    global last_hf_upload_time
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    last_hf_upload_time = 0
+    ok = upload_to_huggingface()
+    update_and_save_status(push_hf=True)
+    return {"status": "uploaded" if ok else "failed"}
+
+@app.get("/api/admin/candidate/{part}")
+def get_candidate(part: str, token: str = ""):
+    if not _candidate_token or not token or not secrets.compare_digest(token, _candidate_token):
+        raise HTTPException(403, "Invalid or expired token")
+    p = CANDIDATE_MODEL_FILE if part == "model" else CANDIDATE_ENGRAM_FILE if part == "engram" else None
+    if p is None or not p.exists(): raise HTTPException(404, "No candidate")
+    return FileResponse(str(p), media_type="application/octet-stream", headers={"X-Global-Step": str(global_step)})
+
+@app.api_route("/api/admin/loss_ratchet", methods=["GET", "POST"])
+def admin_loss_ratchet(request: Request = None, secret: str = "", mode: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if mode:
+        if mode not in ("off", "log", "enforce"): raise HTTPException(400, "mode must be off|log|enforce")
+        HARDEN["LOSS_CHECK_MODE"] = mode
+        log.warning(f"🔧 Loss ratchet mode → {mode}")
+    return {"mode": HARDEN["LOSS_CHECK_MODE"], "failOpen": HARDEN["LOSS_FAIL_OPEN"],
+            "tolerance": HARDEN["LOSS_TOLERANCE"], "evaluatorConfigured": bool(HARDEN["LOSS_CHECK_URL"]),
+            "lastAcceptedLoss": loss_ratchet_state.get("lastAcceptedLoss"),
+            "lastAcceptedStep": loss_ratchet_state.get("lastAcceptedStep"),
+            "recent": loss_ratchet_state["history"][-10:]}
+
+@app.post("/api/admin/clear_byzantine_flags")
+def admin_clear_byzantine(request: Request = None, secret: str = "", client_key: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if client_key:
+        uid = _user_id_from_key(client_key)
+        if uid:
+            with users_lock:
+                if uid in users_db["users"]:
+                    users_db["users"][uid]["stats"]["byzantine_flags"] = 0
+                    save_users_db()
+            try: update_and_save_status(push_hf=False)
+            except Exception as e: log.error(f"status refresh after clear: {e}")
+            return {"status": "cleared", "client": client_key}
+    else:
+        with users_lock:
+            for u in users_db["users"].values(): u["stats"]["byzantine_flags"] = 0
+            save_users_db()
+        byzantine_flag_counts.clear()
+        try: update_and_save_status(push_hf=False)
+        except Exception as e: log.error(f"status refresh after clear: {e}")
+        return {"status": "all_cleared"}
+    raise HTTPException(404, "Not found")
+
+@app.post("/api/admin/set_user_stats")
+def admin_set_user_stats(request: Request = None, secret: str = "", user_id: str = "",
+    contributions: Optional[int] = None, byzantine_flags: Optional[int] = None,
+    total_tokens: Optional[int] = None, total_steps: Optional[int] = None):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not user_id: raise HTTPException(400, "user_id required")
+    with users_lock:
+        u = users_db["users"].get(user_id)
+        if not u: raise HTTPException(404, "User not found")
+        s = u.setdefault("stats", {})
+        if contributions is not None: s["contributions"] = max(0, int(contributions))
+        if byzantine_flags is not None: s["byzantine_flags"] = max(0, int(byzantine_flags))
+        if total_tokens is not None: s["totalTokens"] = max(0, int(total_tokens))
+        if total_steps is not None: s["totalSteps"] = max(0, int(total_steps))
+        save_users_db()
+    try: update_and_save_status(push_hf=False)
+    except Exception as e: log.error(f"status refresh after set_user_stats: {e}")
+    return {"user_id": user_id, "username": u["username"],
+        "stats": {k: s.get(k, 0) for k in ("contributions","byzantine_flags","totalTokens","totalSteps")},
+        "trustScore": compute_trust_score(s)}
+
+def _reset_weights_to_init():
+    """Same initialisation as startup (initialize_model): mode-aware base init + N(0, 0.02) engram."""
+    global global_weights, global_engram_weights, global_step, global_stats, lora_stats
+    global_weights = build_init_weights()
+    global_engram_weights = (torch.randn(ENG_PARAMS) * 0.02).float()
+    global_step = 0
+    _OUTER.update(grad=None, rounds=0)
+    loss_ratchet_state.update({"lastAcceptedLoss": None, "lastAcceptedStep": None, "history": []}); _save_loss_state()
+    global_stats = {"totalTokens": 0, "totalSteps": 0, "lastLoss": 0.0, "lossHistory": []}
+    lora_stats = {"total_submissions": 0, "rank_distribution": {}, "avg_effective_rank": 0, "last_update": None}
+    _WN_CACHE.update(step=None, t=0.0, v=0.0)
+
+@app.post("/api/admin/reset")
+def admin_reset(request: Request = None, secret: str = "", push: int = 1):
+    """Weights back to init; step, tokens, contributions and loss state to 0.
+    push=0 skips the Hugging Face upload (use it if HF_REPO_ID is not the repo you want overwritten)."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with shard_lock:
+        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+        _reset_weights_to_init()
+    save_latest_checkpoint()
+    if push:
+        sync_huggingface_state(); update_and_save_status(push_hf=True)
+    else:
+        update_and_save_status(push_hf=False)
+    return {"status": "reset", "pushedToHuggingFace": bool(push), "globalStep": global_step}
+
+@app.post("/api/admin/reset_run")
+def admin_reset_run(request: Request = None, secret: str = "", dataset: int = 1, pools_and_round: int = 1, push: int = 0):
+    """Full fresh run: weights/step/tokens/contributions (as /reset) + optionally the dataset position and the
+    live pools/round. Users, tokens and the leaderboard are NOT touched. HF push is off by default."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    cleared = ["weights", "step", "tokens", "contributions", "loss_state"]
+    with shard_lock:
+        if round_state.get("is_aggregating"): raise HTTPException(409, "Aggregation in progress, retry in a minute")
+        _reset_weights_to_init()
+        if dataset:
+            data_position.update({"currentChunkIdx": 0, "epoch": 0, "totalSamplesSeen": 0,
+                                  "permutation": [], "permutationPos": 0, "consumed_through_pos": -1})
+            dataset_stats.update({"totalShardsProcessed": 0, "epochsCompleted": 0, "samplesProcessed": 0, "lastUpdate": None})
+            try: save_dataset_state()
+            except Exception as e: log.warning(f"save_dataset_state: {e}")
+            cleared.append("dataset_position")
+        if pools_and_round:
+            with pool_lock:
+                pools.clear(); client_pool_map.clear(); ready_pools.clear()
+            task_tickets.clear()
+            round_state.update({"current_round": 1, "round_start_time": time.time(),
+                                "participating_clients": {}, "last_aggregation_time": 0.0, "force_end_at": None})
+            cleared.append("pools_and_round")
+    try: _persist_round_state("open")
+    except Exception: pass
+    save_latest_checkpoint()
+    if push:
+        sync_huggingface_state(); update_and_save_status(push_hf=True)
+    else:
+        update_and_save_status(push_hf=False)
+    log.warning(f"🔁 admin reset_run: {cleared} push={bool(push)}")
+    return {"ok": True, "cleared": cleared, "globalStep": global_step, "pushedToHuggingFace": bool(push),
+            "usersPreserved": len(users_db.get("users", {}))}
+
+@app.post("/api/admin/force_round_end")
+def admin_force_round_end(request: Request = None, secret: str = "", minutes: float = 0):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if minutes < 0 or minutes > 24 * 60: raise HTTPException(400, "minutes must be 0..1440")
+    with shard_lock:
+        if round_state.get("is_aggregating"): raise HTTPException(409, "Round is already ending — wait for the next round")
+        round_state["force_end_at"] = time.time() + minutes * 60
+        _persist_round_state()
+        ends_at, current = round_state["force_end_at"], round_state["current_round"]
+    PUB.event("admin", action="force_round_end", minutes=minutes)
+    log.warning(f"⏱️ Admin scheduled end of round {current} in {minutes:.1f} min")
+    return {"status": "scheduled", "round": current, "minutes": minutes,
+        "endsAt": datetime.fromtimestamp(ends_at, tz=timezone.utc).isoformat()}
+
+@app.delete("/api/admin/force_round_end")
+def admin_cancel_force_round_end(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with shard_lock: old = round_state.pop("force_end_at", None)
+    _persist_round_state()
+    return {"status": "cancelled" if old is not None else "no_pending_force_end",
+        "cancelledAt": datetime.fromtimestamp(old, tz=timezone.utc).isoformat() if old else None}
+
+@app.post("/api/admin/force_update")
+def admin_force_update(request: Request = None, secret: str = "", min_version: str = "", end_round: bool = True):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if min_version and not _vtuple(min_version): raise HTTPException(400, "min_version must look like 1.9")
+    _set_min_client_version(min_version)
+    ended = "skipped"
+    if end_round:
+        with shard_lock:
+            if round_state.get("is_aggregating"): ended = "already_ending"
+            else:
+                round_state["force_end_at"] = time.time()
+                ended = "scheduled_now"
+    PUB.event("admin", action="force_update", min_version=min_version or "", round_end=ended)
+    log.warning(f"⬆️ Admin force_update: min_version={min_version or '(none)'} round_end={ended}")
+    return {"status": "ok", "minClientVersion": min_version or None, "roundEnd": ended,
+            "blockUnversioned": _block_unversioned}
+
+@app.get("/api/admin/force_update")
+def admin_force_update_status(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    return {"minClientVersion": _min_client_version or None, "blockUnversioned": _block_unversioned}
+
+def _delta_metadata(path: str) -> Optional[dict]:
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<I", f.read(4))[0]
+            return json.loads(f.read(n))
+    except Exception: return None
+
+REF_MICRO_BATCH_TOKENS = 4096     # bs=2 x sl=2048: the nominal client micro-batch
+
+def _round_ref_steps(local_steps=None) -> int:
+    """Optimizer steps a round of `local_steps` chunks contains (A3's `n_ref`).
+
+    Derived from mainline's own accumulation target: `ceil(chunks / TARGET_ACCUM_STEPS)`,
+    i.e. 16 steps for a 500-chunk round and 63 for a 2000-chunk round.  0 when unknown.
+    """
+    try: local = int(local_steps or 0)
+    except (TypeError, ValueError): local = 0
+    try: accum = max(1, int(CROSS_CHECK.get("TARGET_ACCUM_STEPS") or 32))
+    except (TypeError, ValueError): accum = 32
+    return max(1, int(math.ceil(local / accum))) if local > 0 else 0
+
+def _delta_opt_steps(md: Optional[dict]) -> Optional[int]:
+    """Optimizer steps a delta actually took, or None for a legacy client (field absent).
+
+    None is deliberately not 1: a legacy delta carries ~15 optimizer steps, and scaling it
+    by n_ref/1 would double its magnitude instead of leaving it alone.
+    """
+    if not md: return None
+    raw = md.get("optimizerSteps")
+    if raw is None: return None
+    try: n = int(raw)
+    except (TypeError, ValueError): return None
+    return n if n > 0 else None
+
+def _step_scale(n_ref: int, md: Optional[dict]) -> float:
+    """A3: target optimizer steps / delta optimizer steps, clamped to [0.5, 2.0].
+
+    The clamp keeps bad or hostile metadata from inverting or blowing up a delta; legacy
+    deltas (no `optimizerSteps`) are applied unscaled.
+    """
+    if n_ref <= 0: return 1.0
+    n = _delta_opt_steps(md)
+    if n is None: return 1.0
+    return min(2.0, max(0.5, float(n_ref) / float(n)))
+
+def _pool_delta_stats(survivors: list) -> dict:
+    """Token count and agreed optimizer-step count of one pool's survivors (A3 metadata)."""
+    tokens = 0; steps = []
+    for path, _w in survivors:
+        md = _delta_metadata(path) or {}
+        try: tokens += max(0, int(md.get("tokensProcessed") or md.get("tokens") or 0))
+        except (TypeError, ValueError): pass
+        n = _delta_opt_steps(md)
+        if n is not None: steps.append(n)
+    agreed = None
+    if steps:
+        agreed = max(set(steps), key=steps.count)
+        if len(set(steps)) > 1:
+            log.warning(f"⚠️ pool members disagree on optimizerSteps={sorted(set(steps))}; using {agreed}")
+    return {"tokens": tokens, "optimizerSteps": agreed}
+
+def _pool_token_count(pool_result: dict) -> int:
+    """Tokens a ready pool entry represents; 0 when the metadata is absent."""
+    try: t = int(pool_result.get("tokens") or 0)
+    except (TypeError, ValueError): t = 0
+    if t > 0: return t
+    total = 0
+    for path, _w in pool_result.get("deltas", []):
+        md = _delta_metadata(path) or {}
+        try: total += max(0, int(md.get("tokensProcessed") or md.get("tokens") or 0))
+        except (TypeError, ValueError): pass
+    return total
+
+def _find_user_uuid(user_id: str = "", username: str = "") -> Optional[str]:
+    if user_id and user_id in users_db["users"]: return user_id
+    if username:
+        for u in users_db["users"].values():
+            if u.get("username_lower") == username.lower(): return u["uuid"]
+    return None
+
+@app.post("/api/admin/power_user")
+def admin_power_user(request: Request = None, secret: str = "", user_id: str = "", username: str = "",
+                           enabled: bool = True, note: str = ""):
+    """Make an account a power user (enabled=true, default) or remove it (enabled=false).
+    Identify the account by user_id (uuid) or username."""
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not user_id and not username: raise HTTPException(400, "user_id or username required")
+    with users_lock:
+        uid = _find_user_uuid(user_id, username)
+        if not uid: raise HTTPException(404, "User not found")
+        u = users_db["users"][uid]
+        if enabled:
+            u["power"] = True; u["power_since"] = datetime.now(timezone.utc).isoformat()
+            if note: u["power_note"] = note[:200]
+        else:
+            u.pop("power", None); u.pop("power_since", None); u.pop("power_note", None)
+        save_users_db()
+        name = u["username"]
+    log.warning(f"⚡ Admin {'granted' if enabled else 'removed'} power user: {name} ({uid})")
+    try: update_and_save_status(push_hf=False)       # refresh leaderboard.json so the shield shows up
+    except Exception as e: log.error(f"status refresh after power_user: {e}")
+    return {"status": "power_enabled" if enabled else "power_removed", "user_id": uid, "username": name}
+
+@app.get("/api/admin/power_users")
+def admin_list_power_users(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with users_lock:
+        out = [{"user_id": u["uuid"], "username": u["username"], "since": u.get("power_since"),
+                "note": u.get("power_note", "")} for u in users_db["users"].values() if u.get("power")]
+    return {"count": len(out), "soloWeight": POWER["SOLO_WEIGHT"], "soloEnabled": POWER["SOLO_ENABLED"], "joinAnyPool": POWER["JOIN_ANY_POOL"], "powerUsers": out}
+
+@app.post("/api/admin/ban_user")
+def admin_ban_user(request: Request = None, secret: str = "", user_id: str = "", reason: str = "",
+    hours: int = 0, ban_ip: bool = False, purge_pending: bool = True):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not user_id: raise HTTPException(400, "user_id required")
+    until = time.time() + hours * 3600 if hours > 0 else 0.0
+    purged = 0
+    with users_lock:
+        user = users_db["users"].get(user_id)
+        if not user: raise HTTPException(404, "User not found")
+        # Tasks never record the requester's IP; the country tracker keeps the last one seen.
+        with user_countries_lock:
+            last_ip = (user_countries.get(f"user:{user_id}") or {}).get("last_ip")
+        ips = {last_ip} if last_ip else set()
+        banned_users[user_id] = {"username": user["username"], "reason": reason,
+            "bannedAt": time.time(), "until": until, "ips": list(ips)}
+        banned_client_keys[f"user:{user_id}"] = until
+        for token, owner in list(users_db["tokens"].items()):
+            if owner == user_id:
+                del users_db["tokens"][token]
+        if ban_ip:
+            for ip in ips: ban_subnet(ip, f"user {user['username']} banned", hours or 24)
+        save_users_db()
+    if purge_pending:
+        with shard_lock:
+            kept = []
+            for p in round_state["pending_deltas"]:
+                m = _delta_metadata(p)
+                if m and _user_id_from_key(m.get("nodeKey", "")) == user_id:
+                    try: os.remove(p)
+                    except Exception: pass
+                    purged += 1
+                else: kept.append(p)
+            round_state["pending_deltas"] = kept
+        with pool_lock:
+            for pid, pool in list(pools.items()):
+                if pool["status"] == "forming":
+                    gone = [c for c in pool["clients"] if _user_id_from_key(c) == user_id]
+                    for c in gone:
+                        pool["clients"].remove(c)
+                        if client_pool_map.get(c) == pid: client_pool_map.pop(c, None)
+                    if gone and not pool["clients"]:
+                        pools.pop(pid, None); _persist_pool_removed(pid)
+                    elif gone:
+                        _persist_pool_join(pool, pool["clients"][0])
+                for ck in list(pool["deltas"].keys()):
+                    if _user_id_from_key(ck) == user_id:
+                        try: os.remove(pool["deltas"][ck])
+                        except Exception: pass
+                        del pool["deltas"][ck]
+                        purged += 1
+    PUB.event("admin_ban", user=PUB.who(user_id), hours=hours, reason=reason)
+    log.warning(f"🔨 Admin banned {user['username']} ({user_id}) for {hours or 'permanent'}h — {reason} (ips={list(ips)}, purged={purged})")
+    return {"status": "banned", "user_id": user_id, "username": user["username"],
+        "until": datetime.fromtimestamp(until, tz=timezone.utc).isoformat() if until else "permanent",
+        "ips_banned": list(ips) if ban_ip else [], "pending_deltas_purged": purged}
+
+@app.post("/api/admin/unban_user")
+def admin_unban_user(request: Request = None, secret: str = "", user_id: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not user_id: raise HTTPException(400, "user_id required")
+    with users_lock:
+        had = banned_users.pop(user_id, None)
+        banned_client_keys.pop(f"user:{user_id}", None)
+    if had: PUB.event("admin_unban", user=PUB.who(user_id))
+    return {"status": "unbanned" if had else "not_banned", "user_id": user_id}
+
+@app.post("/api/admin/ban_ip")
+def admin_ban_ip(request: Request = None, secret: str = "", ip: str = "", reason: str = "", hours: int = 24):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not ip: raise HTTPException(400, "ip required")
+    ban_subnet(ip, reason or "admin", hours)
+    return {"status": "banned", "ip": ip, "subnet": get_subnet(ip), "hours": hours}
+
+@app.post("/api/admin/clear_subnet_bans")
+def admin_clear_subnet_bans(request: Request = None, secret: str = "", subnet: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    with pool_lock:
+        if subnet:
+            n = 1 if blacklisted_subnets.pop(subnet, None) else 0
+            byzantine_flag_counts.pop(subnet, None)
+            return {"status": "cleared_one" if n else "not_found", "subnet": subnet}
+        count = len(blacklisted_subnets)
+        blacklisted_subnets.clear()
+        byzantine_flag_counts.clear()
+    log.warning(f"🔧 Admin cleared {count} subnet ban(s) + all flag counters")
+    try: update_and_save_status(push_hf=False)
+    except Exception: pass
+    return {"status": "cleared", "subnets_cleared": count}
+
+@app.get("/api/admin/bans")
+def admin_list_bans(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    now = time.time()
+    return {"users": [{"user_id": uid, **b} for uid, b in banned_users.items() if not b.get("until") or b["until"] > now],
+        "client_keys": [{"client_key": k, "expires_in_s": int(v - now) if v else None}
+                        for k, v in banned_client_keys.items() if not v or v > now],
+        "subnets": [{"subnet": k, "expires_in_s": int(v - now)} for k, v in blacklisted_subnets.items() if v > now],
+        "force_end_at": round_state.get("force_end_at"), "current_round": round_state["current_round"],
+        "is_aggregating": round_state.get("is_aggregating", False)}
+
+# ============ PUBLIC STATS ============
+@app.get("/api/stats")
+def get_stats(request: Request):
+    recent = global_stats["lossHistory"][-10:]
+    avg_loss = sum(recent) / len(recent) if recent else 0.0
+    loss_history = global_stats["lossHistory"]
+    training_loss_change = (round(((loss_history[-1] - loss_history[0]) / loss_history[0]) * 100, 1)
+        if len(loss_history) >= 2 and loss_history[0] > 0 else 0.0)
+    with users_lock: total_users = len(users_db["users"])
+    active_gpus = _active_client_count()
+    auth_user = get_current_user(request)
+    your_contribution = 0.0
+    if auth_user:
+        total_tokens = global_stats["totalTokens"]
+        if total_tokens > 0: your_contribution = round((auth_user["stats"].get("totalTokens", 0) / total_tokens) * 100, 4)
+    with pool_lock:
+        mm = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
+            "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
+            "trainingPools": sum(1 for p in pools.values() if p["status"] == "training"),
+            "readyPools": len(ready_pools)}
+        mm["poolBreakdown"] = _pool_hardware_breakdown(pools.values())
+    return {"totalParticipants": total_users, "totalContributions": lora_stats.get("total_submissions", 0),
+        "activeGpus": active_gpus, "totalTokens": global_stats["totalTokens"],
+        "trainingLossChange": training_loss_change, "yourContribution": your_contribution,
+        "activeNow": active_gpus, "totalSteps": global_stats["totalSteps"], "globalStep": global_step,
+        "modelSize": MODEL_SIZE, "lastLoss": global_stats["lastLoss"], "avgLoss": avg_loss,
+        "weightNorm": _weight_norm_for_stats(),
+        "loraStats": lora_stats, "totalUsers": total_users, "activeContributors": active_gpus,
+        "lossHistory": global_stats["lossHistory"][-20:],
+        "datasetStats": {"totalChunks": dataset_info["totalChunks"], "currentChunk": data_position["currentChunkIdx"],
+            "currentEpoch": data_position["epoch"], "totalShardsProcessed": dataset_stats["totalShardsProcessed"],
+            "epochsCompleted": dataset_stats["epochsCompleted"],
+            "shuffleEnabled": FL_CONFIG.get("SHUFFLE_CHUNKS", True),
+            "permutationProgress": data_position.get("permutationPos", 0),
+            "permutationSize": len(data_position.get("permutation", [])),
+            "consumedThroughPos": data_position.get("consumed_through_pos", -1)},
+        "currentRound": round_state["current_round"], "forceEndAt": round_state.get("force_end_at"),
+        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
+            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
+            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"],
+            "banThreshold": CROSS_CHECK["BAN_THRESHOLD"]},
+        "matchmaking": mm, "byzantineFlagCounts": dict(byzantine_flag_counts),
+        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED,
+            "uploadIntervalHours": HF_UPLOAD_INTERVAL_HOURS,
+            "revision": current_hf_revision, "revisionStep": hf_revision_global_step,
+            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
+
+@app.get("/api/admin/disk")
+async def admin_disk(request: Request = None, secret: str = ""):
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    return await run_in_threadpool(_disk_report)
+
+# ============ PUBLIC LOG ENDPOINTS (no secret needed, no private data inside) ============
+@app.get("/api/public_log")
+def api_public_log(limit: int = 200, type: str = "", since: int = 0):
+    return {"events": PUB.tail(limit, type, since)}
+
+@app.get("/api/loss_history")
+def api_loss_history(rounds: int = 2000, pools: int = 2000):
+    with PUB._lock:
+        r = list(PUB.rounds)[-max(1, min(rounds, 20000)):]
+        p = list(PUB.pools)[-max(1, min(pools, 2000)):]
+    return {"rounds": r, "pools": p, "note": "loss = token-weighted client-reported training loss of cross-checked deltas; "
+            "heldoutLoss (when present) is the server-side evaluator's loss"}
+
+@app.get("/api/proposals")
+def list_proposals(limit: int = 100):
+    if ORCH is None: return {"proposals": []}
+    return {"proposals": ORCH.proposals.list(limit)}
+
+@app.post("/api/proposals")
+async def create_proposal(request: Request):
+    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
+    body = await request.json()
+    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    try:
+        return ORCH.proposals.create(body.get("title", ""), body.get("body", ""), actor)
+    except ValueError as exc:
+        raise HTTPException(400, {"reason": str(exc)})
+
+@app.post("/api/proposals/{proposal_id}/vote")
+def vote_proposal(proposal_id: str, request: Request):
+    if ORCH is None: raise HTTPException(404, "Orchestrator state disabled")
+    actor = (get_current_user(request) or {}).get("uuid") or get_client_key(request)
+    try:
+        return ORCH.proposals.vote_with_ledger(proposal_id, actor)
+    except KeyError:
+        raise HTTPException(404, {"reason": "proposal_not_found"})
+    except PermissionError as exc:
+        raise HTTPException(403, {"reason": str(exc)})
+
+@app.get("/api/leaderboard/verified")
+def get_verified_leaderboard(limit: int = 100):
+    if ORCH is None:
+        return {"source": "verified", "entries": [],
+                "totals": {"actors": 0, "tokens": 0, "submissions": 0}}
+    return ORCH.leaderboard.verified(limit)
+
+@app.get("/api/leaderboard/reported")
+def get_reported_leaderboard():
+    with users_lock:
+        entries = [{"uuid": u["uuid"], "username": u["username"],
+                    "contributions": u["stats"].get("contributions", 0),
+                    "totalTokens": u["stats"].get("totalTokens", 0),
+                    "totalSteps": u["stats"].get("totalSteps", 0),
+                    "trustScore": compute_trust_score(u["stats"]),
+                    "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+                    "power": bool(u.get("power", False))}
+                   for u in users_db["users"].values()]
+    entries.sort(key=lambda x: x["totalTokens"], reverse=True)
+    if ORCH is None:
+        return {"source": "reported", "entries": entries}
+    return ORCH.leaderboard.legacy(entries)
+
+@app.get("/api/leaderboard")
+def get_leaderboard():
+    lb_file = BASE_DIR / "leaderboard.json"
+    if lb_file.exists():
+        try:
+            with open(lb_file, 'r', encoding='utf-8') as f: return json.load(f)
+        except Exception: pass
+    with users_lock:
+        users_list = [{"uuid": u["uuid"], "username": u["username"],
+            "contributions": u["stats"].get("contributions", 0),
+            "totalTokens": u["stats"].get("totalTokens", 0),
+            "totalSteps": u["stats"].get("totalSteps", 0),
+            "trustScore": compute_trust_score(u["stats"]),
+            "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+            "power": bool(u.get("power", False))} for u in users_db["users"].values()]
+    return sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
+
+@app.get("/api/leaderboard/daily")
+def get_daily_leaderboard(date: str = "", days: int = 1, limit: int = 100):
+    """Tokens processed per user over UTC days. `date=YYYY-MM-DD` (default: today, UTC),
+    `days=N` sums that day and the N-1 days before it (1..30), `limit` caps the rows (1..1000).
+    Counts what each user's accepted submissions claimed, same basis as the all-time leaderboard.
+    History starts when this endpoint was deployed."""
+    try: end = datetime.strptime(date, "%Y-%m-%d").replace(tzinfo=timezone.utc) if date else datetime.now(timezone.utc)
+    except ValueError: raise HTTPException(400, "date must be YYYY-MM-DD")
+    days = max(1, min(int(days), 30)); limit = max(1, min(int(limit), 1000))
+    keys = [(end - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
+    rows = []
+    with users_lock:
+        for u in users_db["users"].values():
+            d = (u.get("stats") or {}).get("daily") or {}
+            t = st = sub = 0
+            for k in keys:
+                r = d.get(k)
+                if r: t += r.get("tokens", 0); st += r.get("steps", 0); sub += r.get("submissions", 0)
+            if t > 0:
+                rows.append({"uuid": u["uuid"], "username": u["username"], "tokens": t, "steps": st,
+                             "submissions": sub, "trustScore": compute_trust_score(u["stats"]),
+                             "byzantineFlags": u["stats"].get("byzantine_flags", 0), "power": bool(u.get("power", False))})
+    rows.sort(key=lambda r: r["tokens"], reverse=True)
+    total = sum(r["tokens"] for r in rows)
+    for i, r in enumerate(rows): r["rank"] = i + 1
+    now = datetime.now(timezone.utc)
+    nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return {"from": keys[-1], "to": keys[0], "days": days, "timezone": "UTC",
+            "totalTokens": total, "participants": len(rows), "resetsAt": nxt.isoformat(), "leaderboard": rows[:limit]}
+
+@app.get("/api/checkpoint")
+def get_checkpoint(request: Request, format: str = "bf16"):
+    if not LATEST_CHECKPOINT_FILE.exists(): raise HTTPException(404, "No checkpoint")
+    return StreamingResponse(_stream_f32_file(LATEST_CHECKPOINT_FILE, MODEL_SIZE, format),
+        media_type="application/octet-stream",
+        headers={"X-Global-Step": str(global_step), "X-Model-Size": str(MODEL_SIZE)})
+
+@app.get("/api/engram_checkpoint")
+def get_engram_checkpoint(request: Request, format: str = "bf16"):
+    if not ENGRAM_CHECKPOINT_FILE.exists(): raise HTTPException(404, "No engram checkpoint")
+    return StreamingResponse(_stream_f32_file(ENGRAM_CHECKPOINT_FILE, ENG_PARAMS, format),
+        media_type="application/octet-stream",
+        headers={"X-Global-Step": str(global_step), "X-Engram-Size": str(ENG_PARAMS)})
+
+@app.get("/api/model_info")
+def get_model_info():
+    return {"architecture": MODEL_CONFIG["architecture"], "parameters": MODEL_SIZE, "engramParams": ENG_PARAMS,
+        "config": MODEL_CONFIG, "globalStep": global_step, "currentRound": round_state["current_round"],
+        "crossCheck": {"enabled": CROSS_CHECK["ENABLED"], "cohortSize": CROSS_CHECK["COHORT_SIZE"],
+            "maxOverflow": CROSS_CHECK["MAX_OVERFLOW"], "threshold": CROSS_CHECK["DISTANCE_THRESHOLD_RATIO"],
+            "targetBatchSize": CROSS_CHECK["TARGET_BATCH_SIZE"], "targetLocalSteps": CROSS_CHECK["TARGET_LOCAL_STEPS"],
+            "targetOptimizer": CROSS_CHECK["TARGET_OPTIMIZER"]},
+        "matchmaking": {"poolSize": MATCHMAKING["POOL_SIZE"], "poolTimeoutS": MATCHMAKING["POOL_TIMEOUT_S"],
+            "formingTimeoutS": MATCHMAKING["FORMING_TIMEOUT_S"],
+            "bf16SoloDissolveS": MATCHMAKING["BF16_SOLO_DISSOLVE_S"],
+            "fp32SoloDissolveS": MATCHMAKING["FP32_SOLO_DISSOLVE_S"],
+            "hwBsTolerance": MATCHMAKING["HW_BS_TOLERANCE"],
+            "matchingRule": "v2.3: backend exact; optim normalize+wildcard+fp32/8bit mix; autocast asymmetric (fp32 pool accepts any, bf16 pool bf16 only); solo forming pools re-matched on every poll"},
+        "huggingface": {"repoId": HF_REPO_ID, "enabled": HF_ENABLED, "revision": current_hf_revision,
+            "revisionStep": hf_revision_global_step,
+            "directDownloads": bool(_build_hf_weights_metadata("bf16"))} if HF_ENABLED else {}}
+
+@app.post("/api/admin/restore_from_hf")
+def admin_restore_from_hf(request: Request = None, secret: str = "", revision: str = "", step: int = -1):
+    global global_weights, global_engram_weights, global_step
+    if not _admin_ok(_admin_secret(request, secret)): raise HTTPException(403, "Invalid secret")
+    if not HF_ENABLED: raise HTTPException(503, "HF disabled")
+    if not revision: raise HTTPException(400, "revision required (commit SHA or tag)")
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+    hf_cache = CHECKPOINT_DIR / "hf_cache"
+    hf_cache.mkdir(parents=True, exist_ok=True)
+    log.warning(f"🔧 Restore-from-HF: revision={revision[:12]} requested_step={step}")
+    try:
+        cfg_path = hf_hub_download(repo_id=HF_REPO_ID, filename="training_state.json",
+            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
+        with open(cfg_path, 'r', encoding='utf-8') as f: hf_cfg = json.load(f)
+        hf_step = int(hf_cfg.get("globalStep", -1))
+        if hf_step < 0: raise ValueError("no globalStep in training_state.json")
+    except Exception as e: raise HTTPException(500, f"training_state.json at {revision}: {e}")
+    if step < 0: step = hf_step
+    elif step != hf_step:
+        log.warning(f"⚠️ Requested step={step} but training_state.json says {hf_step}; using requested")
+    try:
+        st_path = hf_hub_download(repo_id=HF_REPO_ID, filename="model_bf16.safetensors",
+            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
+        tensors = load_file(st_path)
+        if "weights" not in tensors: raise ValueError(f"no 'weights' key; keys={list(tensors.keys())[:5]}")
+        w = tensors["weights"]
+        if w.numel() != MODEL_SIZE: raise ValueError(f"numel mismatch: {w.numel():,} vs {MODEL_SIZE:,}")
+        arr = w.float().numpy().astype(np.float32)
+        del w, tensors; gc.collect(); _trim_heap()
+    except Exception as e: raise HTTPException(500, f"weights at {revision}: {e}")
+    step_bin = CHECKPOINT_DIR / f"model_step_{step}.bin"
+    tmp = step_bin.with_suffix('.bin.tmp')
+    try:
+        with open(tmp, 'wb') as f:
+            for i in range(0, len(arr), 10_000_000): arr[i:i + 10_000_000].tofile(f)
+        os.replace(tmp, step_bin)
+        log.info(f"💾 Wrote {step_bin} ({step_bin.stat().st_size / 1024**2:.1f} MB)")
+    except Exception as e:
+        try: tmp.unlink(missing_ok=True)
+        except: pass
+        raise HTTPException(500, f"write .bin: {e}")
+    try:
+        new_w = np.fromfile(step_bin, dtype=np.float32)
+        if len(new_w) != MODEL_SIZE: raise ValueError(f"size {len(new_w):,} != {MODEL_SIZE:,}")
+        with shard_lock:
+            global_weights = torch.from_numpy(new_w.copy())
+            with stats_lock: global_step = step
+        log.warning(f"🔧 global_weights ← step {step} (revision {revision[:12]})")
+    finally:
+        del arr; gc.collect(); _trim_heap()
+    try:
+        eng_path = hf_hub_download(repo_id=HF_REPO_ID, filename="engram_bf16.safetensors",
+            revision=revision, token=HF_TOKEN, cache_dir=str(hf_cache))
+        et = load_file(eng_path)
+        if "weights" in et:
+            ew = et["weights"]
+            if ew.numel() == ENG_PARAMS:
+                with shard_lock: global_engram_weights = ew.float().cpu()
+                step_eng = CHECKPOINT_DIR / f"engram_step_{step}.bin"
+                tmp_e = step_eng.with_suffix('.bin.tmp')
+                with open(tmp_e, 'wb') as f:
+                    for i in range(0, ENG_PARAMS, 10_000_000):
+                        global_engram_weights[i:i+10_000_000].float().numpy().astype(np.float32).tofile(f)
+                os.replace(tmp_e, step_eng)
+                log.info(f"🧠 Restored engram step {step}")
+    except Exception as e: log.warning(f"⚠️ Engram restore skipped: {e}")
+    save_latest_checkpoint()
+    pushed = upload_to_huggingface()
+    try: update_and_save_status(push_hf=True)
+    except Exception as e: log.error(f"status: {e}")
+    wte_norm = flat_norm(global_weights[:MODEL_CONFIG["vocabSize"] * MODEL_CONFIG["dim"]])
+    return {"status": "restored", "revision": revision, "step": step, "hf_step": hf_step,
+        "model_size": MODEL_SIZE, "wte_norm": wte_norm, "pushed_to_hf": pushed}
+
+# ============ STARTUP ============
+@app.on_event("startup")
+async def startup():
+    # The route handlers are plain `def` (threadpool). Bound the pool so a burst of polling clients
+    # cannot exhaust pids.max; it must stay well above the number of requests that can wait on a lock.
+    # Set here because the limiter only exists inside the running event loop.
+    anyio.to_thread.current_default_thread_limiter().total_tokens = int(os.environ.get("CROWDGPT_REQUEST_THREADS", "24"))
+    log.info(f"🔧 Request thread pool: {anyio.to_thread.current_default_thread_limiter().total_tokens}")
+    load_dataset_state(); load_users_db(); load_global_state(); _load_loss_state()
+    initialize_model()
+    weights_ok = load_model_weights()
+    engram_ok = load_engram_weights()
+    if global_step > 0 and not (weights_ok and engram_ok):
+        raise RuntimeError(f"Saved state is at step {global_step} but its checkpoint could not be loaded; "
+                           "refusing to continue on random weights. Restore model_latest.bin / "
+                           "engram_latest.bin or reset the run.")
+    # Registered only now: an exit before state is loaded must not overwrite real files with empty state.
+    atexit.register(emergency_save)
+    _load_user_countries() 
+    initialize_dataset(); _ensure_permutation(); _crash_recovery()
+    restored = _restore_orchestrator_state()
+    if not restored:
+        with pool_lock:
+            pools.clear(); client_pool_map.clear(); ready_pools.clear()
+        round_state["round_start_time"] = time.time()
+        last = ORCH.scheduling.load_round() if ORCH is not None else None
+        # Never reuse a round number: records and receipts are keyed by round.
+        round_state["current_round"] = max(global_step + 1, (last.round + 1) if last else 0)
+        _persist_round_state()
+    try:
+        if not restored:
+            for f in DELTA_TEMP_DIR.glob("*.bin"): f.unlink()
+            log.info("🧹 Cleared old pending delta files")
+        else:
+            log.info("🧹 Kept pending delta files referenced by the restored round")
+    except Exception: pass
+    try:
+        for p in UPLOAD_DIR.iterdir():
+            if p.is_dir(): shutil.rmtree(p, ignore_errors=True)
+            else: p.unlink(missing_ok=True)
+        log.info("🧹 Cleared old pending upload dirs")
+    except Exception: pass
+    try:
+        for f in WORK_TMP.iterdir():
+            if f.is_file(): f.unlink(missing_ok=True)
+        log.info("🧹 Cleared old work_tmp files")
+    except Exception: pass
+    sync_huggingface_state(); update_and_save_status(push_hf=True)
+    log.info("=" * 60)
+    log.info(f"🚀 CrowdGPT Coordinator on port {PORT} (v2.3 solo-rematch + optim-normalize)")
+    log.info(f"⏱️  Round: {round_state['round_duration_hours']}h")
+    log.info(f"🎲 Shuffle: {FL_CONFIG['SHUFFLE_CHUNKS']} | epoch={data_position['epoch']} | "
+             f"pos={data_position['permutationPos']}/{len(data_position['permutation'])}")
+    log.info(f"📦 Dataset: {dataset_info['totalChunks']} chunks")
+    log.info(f"👥 Matchmaking: pool_size={MATCHMAKING['POOL_SIZE']} pool_timeout={MATCHMAKING['POOL_TIMEOUT_S']}s")
+    log.info(f"   → bf16 solo dissolve={MATCHMAKING['BF16_SOLO_DISSOLVE_S']}s, "
+             f"fp32 solo dissolve={MATCHMAKING['FP32_SOLO_DISSOLVE_S']}s")
+    log.info(f"🎯 Priority: FP32 pools > BF16 pools; FP32 accepts any, BF16 bf16-only")
+    log.info(f"🎯 Optim: normalize aliases + allow fp32/8bit AdamW to mix; 'any' = wildcard")
+    log.info(f"🔄 Solo forming pools re-matched on every poll (v2.3)")
+    log.info(f"🔒 Exactly-once: chunk advances per-pool at activation; merge only at round-end.")
+    log.info(f"🔄 Initialized round {round_state['current_round']}")
+    _log_hardening_summary()
+    _log_cross_check_summary()
+    PUB.event("server_start", step=global_step, round=round_state["current_round"], users=len(users_db["users"]))
+    log.info("=" * 60)
+
+
+@app.on_event("shutdown")
+def shutdown():
+    # uvicorn re-raises SIGTERM/SIGINT after a clean shutdown, which skips atexit hooks, so save here.
+    # Not reached when startup() failed, so state that was never loaded is never written.
+    atexit.unregister(emergency_save)
+    emergency_save()
+
+def wire_anchor_from_env() -> dict | None:
+    """Register the deployment's anchor step if one was configured.
+
+    See ``anchor_runtime``: ``CROWDGPT_ANCHOR_FACTORY=module:callable`` supplies a
+    step, ``CROWDGPT_ANCHOR_EVERY`` supplies the cadence. Both unset (the default)
+    leaves the server exactly as it was. A broken factory is logged and ignored —
+    anchoring is an optimisation, not a correctness requirement of a round.
+    """
+    try:
+        import anchor_runtime
+        state = anchor_runtime.wire_from_env(set_anchor_step)
+    except Exception as exc:                              # noqa: BLE001 - env wiring
+        log.error("❌ Anchor factory wiring failed: %s", exc)
+        return None
+    if state is not None:
+        log.info("⚓ Anchor factory wired: every %s round(s)", state.get("every"))
+    return state
+
+import socket
+def _bind_host():
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)   # dual-stack
+        s.bind(("::", 0)); s.close()
+        return "::"
+    except OSError:
+        return "0.0.0.0"          # no IPv6 in this container
+
+if __name__ == "__main__":
+    import uvicorn
+    wire_anchor_from_env()
+    from logging.handlers import RotatingFileHandler
+    log_file = BASE_DIR / "server.log"
+    file_handler = RotatingFileHandler(log_file, maxBytes=50 * 1024 * 1024, backupCount=5)
+    file_handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+    logging.getLogger().addHandler(file_handler)
+    logging.getLogger().setLevel(logging.INFO)
+
+    import threading as _th
+    try: import resource; _np = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+    except Exception: _np = '?'
+    log.info(f"🔧 Threads: cpu={os.cpu_count()} torch={torch.get_num_threads()} active={_th.active_count()} "
+             f"nproc_soft={_np}")
+    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info",
+                access_log=os.environ.get("CROWDGPT_ACCESS_LOG", "1") == "1")

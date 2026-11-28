@@ -1,0 +1,21 @@
+# AMD — the local-version pin keeps pip on the ROCm wheel; without it the
+# PyPI extra index can satisfy `torch` with a CUDA or CPU build.
+#
+# This file targets current ROCm (7.x, e.g. Strix Halo / gfx1150). Old cards
+# that need the ROCm 6.0 wheeltree (gfx906 / MI50) still use install_old.sh.
+--index-url https://download.pytorch.org/whl/rocm7.2
+--extra-index-url https://pypi.org/simple
+
+torch>=2.6.0+rocm7.2
+numpy>=1.24.0
+requests>=2.28.0
+sentencepiece
+tiktoken
+transformers
+safetensors
+rich>=13.0.0
+psutil>=5.9.0
+pywebview
+# web UI (--web)
+fastapi>=0.110
+uvicorn>=0.29
