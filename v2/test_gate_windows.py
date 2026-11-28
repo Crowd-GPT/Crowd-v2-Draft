@@ -41,7 +41,9 @@ class WindowCountTest(unittest.TestCase):
         v = judge_delta("d", [5.0, 5.1], [5.0], eval_hash="e")
         self.assertFalse(v.measured)
         self.assertEqual(v.reason, "window_mismatch")
-        self.assertTrue(math.isnan(v.gain))
+        # No measurement means no gain claim; NaN would poison the record.
+        self.assertEqual(v.gain, 0.0)
+        self.assertFalse(v.measured)
 
     def test_a_real_regression_is_still_rejected_once_measured(self):
         base = [5.0, 5.2, 4.8, 5.1]
