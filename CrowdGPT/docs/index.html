@@ -3398,13 +3398,13 @@ function drawLossGraph() {
   ctx.textAlign = 'left';  ctx.fillText(fmtT(rawData[0].ts), pad, yLab);
   ctx.textAlign = 'right'; ctx.fillText(fmtT(rawData[rawData.length - 1].ts) + '  → newest', pad + pW, yLab);
   if (W >= 620) { ctx.textAlign = 'center'; ctx.fillText(S.pools + ' pools - smoothed over ~' + S.windowPools + ' pools - extremes clipped', pad + pW / 2, yLab); }
-  ctx.textAlign = 'left';  ctx.fillText(mx.toFixed(2), pad + 2, pad + 10);
-  ctx.fillText(mn.toFixed(2), pad + 2, pad + pH - 4);
+  ctx.textAlign = 'left';  ctx.fillText(fmtLoss(mx), pad + 2, pad + 10);
+  ctx.fillText(fmtLoss(mn), pad + 2, pad + pH - 4);
   { const [lx, ly] = P[P.length - 1];
     ctx.beginPath(); ctx.arc(lx, ly, 3, 0, Math.PI * 2); ctx.fillStyle = isDark ? '#22c55e' : '#16a34a'; ctx.fill(); }
 
   const lastEl = document.getElementById('loss-last');
-  if (lastEl) lastEl.textContent = vals[vals.length - 1].toFixed(4);
+  if (lastEl) lastEl.textContent = fmtLoss(vals[vals.length - 1]);
 }
 
 loadLossHistory();
@@ -3634,10 +3634,15 @@ function pickLoss(d) {
   return { held, train, ci: { low, high }, round, kind: held != null ? 'heldout' : 'training' };
 }
 
+function fmtLoss(value) {
+  if (value == null || value === '' || !Number.isFinite(Number(value))) return '—';
+  return String(value);
+}
+
 function lossSubText(p) {
   if (p.kind === 'heldout') {
     return p.ci.low != null && p.ci.high != null
-      ? t('loss.sub.heldout.ci', { low: p.ci.low.toFixed(3), high: p.ci.high.toFixed(3), round: p.round ?? '—' })
+      ? t('loss.sub.heldout.ci', { low: fmtLoss(p.ci.low), high: fmtLoss(p.ci.high), round: p.round ?? '—' })
       : t('loss.sub.heldout', { round: p.round ?? '—' });
   }
   return p.train == null ? t('loss.sub.unevaluated') : t('loss.sub.training');
@@ -3647,7 +3652,7 @@ function renderLossStat(d) {
   if (d) lastStatusPayload = d;
   const p = pickLoss(d);
   const shown = p.kind === 'heldout' ? p.held : p.train;
-  const value = shown == null ? '—' : Number(shown).toFixed(4);
+  const value = fmtLoss(shown);
 
   const homeEl = document.getElementById('home-stat-loss');
   if (homeEl) {
