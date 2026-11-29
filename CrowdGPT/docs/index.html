@@ -763,8 +763,8 @@ footer { border-top: 1px solid var(--border); padding: 38px 0; padding-bottom: c
   .footer-links { gap: 16px; justify-content: center; }
   table { font-size: 15px; }
   th, td { padding: 12px 14px; }
-  .lb-table th:nth-child(4), .lb-table td:nth-child(4),
-  .lb-table th:nth-child(6), .lb-table td:nth-child(6) { display: none; }
+  #lb-users-wrap .lb-table th:nth-child(4), #lb-users-wrap .lb-table td:nth-child(4),
+  #lb-users-wrap .lb-table th:nth-child(6), #lb-users-wrap .lb-table td:nth-child(6) { display: none; }
   .fit-image { max-width: min(100%,380px); }
   .feature-item { grid-template-columns: 22px minmax(0,1fr); gap: 14px; }
   .feature-icon { width: 20px; height: 20px; margin-top: 3px; }
@@ -1361,6 +1361,10 @@ footer { border-top: 1px solid var(--border); padding: 38px 0; padding-bottom: c
     </div>
 
     <div class="lb-toolbar" id="lb-toolbar">
+      <div class="lb-modes" id="lb-views" role="tablist" aria-label="Leaderboard view">
+        <button type="button" class="lb-mode-btn active" data-view="users" role="tab" data-i18n="contrib.view.users">Users</button>
+        <button type="button" class="lb-mode-btn" data-view="countries" role="tab" data-i18n="contrib.view.countries">Countries</button>
+      </div>
       <div class="lb-modes" id="lb-modes" role="tablist" aria-label="Leaderboard period">
         <button type="button" class="lb-mode-btn" data-mode="all" role="tab" data-i18n="contrib.mode.all">All time</button>
         <button type="button" class="lb-mode-btn" data-mode="week" role="tab" data-i18n="contrib.mode.week">Weekly</button>
@@ -1382,7 +1386,7 @@ footer { border-top: 1px solid var(--border); padding: 38px 0; padding-bottom: c
 
     <div class="lb-note" id="lb-note"></div>
 
-    <div class="table-wrap">
+    <div class="table-wrap" id="lb-users-wrap">
       <table class="lb-table">
         <thead>
           <tr>
@@ -1397,6 +1401,21 @@ footer { border-top: 1px solid var(--border); padding: 38px 0; padding-bottom: c
         <tbody id="lb-body">
           <tr><td colspan="6" class="empty-state"><span class="loading-dot"></span> Loading leaderboard...</td></tr>
         </tbody>
+      </table>
+    </div>
+
+    <div class="table-wrap" id="lb-countries-wrap" hidden>
+      <table class="lb-table">
+        <thead>
+          <tr>
+            <th style="width: 60px;" data-i18n="contrib.th.rank">Rank</th>
+            <th data-i18n="contrib.th.country">Country</th>
+            <th class="right" data-i18n="contrib.th.tokens">Tokens</th>
+            <th class="right" data-i18n="contrib.th.contributors">Contributors</th>
+            <th class="right" data-i18n="contrib.th.share">Share</th>
+          </tr>
+        </thead>
+        <tbody id="lb-country-body"></tbody>
       </table>
     </div>
 
@@ -1575,6 +1594,7 @@ footer { border-top: 1px solid var(--border); padding: 38px 0; padding-bottom: c
 <script>
 const HF_STATUS_URL = 'https://huggingface.co/Vxtzq/crowd-v1.5/resolve/main/status.json';
 const HF_LEADERBOARD_URL = 'https://huggingface.co/Vxtzq/crowd-v1.5/resolve/main/leaderboard.json';
+const HF_COUNTRIES_URL = 'https://huggingface.co/Vxtzq/crowd-v1.5/resolve/main/countries.json';
 const API_BASE = 'https://server.crowdgpt.net';
 
 const TOKEN_GOAL = 100e9;
@@ -1738,6 +1758,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "All time", 'contrib.mode.week': "Weekly", 'contrib.mode.day': "Daily",
     'contrib.mode.note.week': "Tokens processed in the last 7 days (UTC).", 'contrib.mode.note.day': "Tokens processed today (UTC), resets at 00:00 UTC.",
     'contrib.mode.empty': "No tokens processed in this period yet.", 'contrib.mode.unavailable': "This leaderboard isn't available yet.",
+    'contrib.view.users': 'Users',
+    'contrib.view.countries': 'Countries',
+    'contrib.th.country': 'Country',
+    'contrib.th.contributors': 'Contributors',
+    'contrib.th.share': 'Share',
     'contrib.full.count_one': '1 user',
     'contrib.full.count_many': '{n} users',
     'contrib.full.pagination.prev': 'Previous page',
@@ -1943,6 +1968,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "Total", 'contrib.mode.week': "Hebdo", 'contrib.mode.day': "Jour",
     'contrib.mode.note.week': "Tokens traités ces 7 derniers jours (UTC).", 'contrib.mode.note.day': "Tokens traités aujourd'hui (UTC), remise à zéro à 00:00 UTC.",
     'contrib.mode.empty': "Aucun token traité sur cette période.", 'contrib.mode.unavailable': "Ce classement n'est pas encore disponible.",
+    'contrib.view.users': 'Utilisateurs',
+    'contrib.view.countries': 'Pays',
+    'contrib.th.country': 'Pays',
+    'contrib.th.contributors': 'Contributeurs',
+    'contrib.th.share': 'Part',
     'contrib.full.count_one': '1 utilisateur',
     'contrib.full.count_many': '{n} utilisateurs',
     'contrib.full.pagination.prev': 'Page précédente',
@@ -2169,6 +2199,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "Gesamt", 'contrib.mode.week': "Woche", 'contrib.mode.day': "Heute",
     'contrib.mode.note.week': "Verarbeitete Tokens der letzten 7 Tage (UTC).", 'contrib.mode.note.day': "Heute verarbeitete Tokens (UTC), Reset um 00:00 UTC.",
     'contrib.mode.empty': "In diesem Zeitraum wurden noch keine Tokens verarbeitet.", 'contrib.mode.unavailable': "Diese Rangliste ist noch nicht verfügbar.",
+    'contrib.view.users': 'Nutzer',
+    'contrib.view.countries': 'Länder',
+    'contrib.th.country': 'Land',
+    'contrib.th.contributors': 'Beitragende',
+    'contrib.th.share': 'Anteil',
     'contrib.full.count_one': '1 Benutzer',
     'contrib.full.count_many': '{n} Benutzer',
     'contrib.full.pagination.prev': 'Vorherige Seite',
@@ -2388,6 +2423,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "Total", 'contrib.mode.week': "Semanal", 'contrib.mode.day': "Diario",
     'contrib.mode.note.week': "Tokens procesados en los últimos 7 días (UTC).", 'contrib.mode.note.day': "Tokens procesados hoy (UTC), se reinicia a las 00:00 UTC.",
     'contrib.mode.empty': "Aún no se han procesado tokens en este periodo.", 'contrib.mode.unavailable': "Esta clasificación aún no está disponible.",
+    'contrib.view.users': 'Usuarios',
+    'contrib.view.countries': 'Países',
+    'contrib.th.country': 'País',
+    'contrib.th.contributors': 'Contribuyentes',
+    'contrib.th.share': 'Cuota',
     'contrib.full.count_one': '1 usuario',
     'contrib.full.count_many': '{n} usuarios',
     'contrib.full.pagination.prev': 'Página anterior',
@@ -2607,6 +2647,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "Tümü", 'contrib.mode.week': "Haftalık", 'contrib.mode.day': "Günlük",
     'contrib.mode.note.week': "Son 7 günde işlenen token (UTC).", 'contrib.mode.note.day': "Bugün işlenen token (UTC), 00:00 UTC'de sıfırlanır.",
     'contrib.mode.empty': "Bu dönemde henüz token işlenmedi.", 'contrib.mode.unavailable': "Bu sıralama henüz kullanılamıyor.",
+    'contrib.view.users': 'Kullanıcılar',
+    'contrib.view.countries': 'Ülkeler',
+    'contrib.th.country': 'Ülke',
+    'contrib.th.contributors': 'Katkıda bulunanlar',
+    'contrib.th.share': 'Pay',
     'contrib.full.count_one': '1 kullanıcı',
     'contrib.full.count_many': '{n} kullanıcı',
     'contrib.full.pagination.prev': 'Önceki sayfa',
@@ -2830,6 +2875,11 @@ const TRANSLATIONS = {
     'contrib.mode.all': "总榜", 'contrib.mode.week': "周榜", 'contrib.mode.day': "日榜",
     'contrib.mode.note.week': "过去 7 天处理的 Token（UTC）。", 'contrib.mode.note.day': "今日处理的 Token（UTC），每天 00:00 UTC 重置。",
     'contrib.mode.empty': "此期间尚无已处理的 Token。", 'contrib.mode.unavailable': "此排行榜暂不可用。",
+    'contrib.view.users': '用户',
+    'contrib.view.countries': '国家/地区',
+    'contrib.th.country': '国家/地区',
+    'contrib.th.contributors': '贡献者',
+    'contrib.th.share': '占比',
     'contrib.full.count_one': '1 位用户',
     'contrib.full.count_many': '{n} 位用户',
     'contrib.full.pagination.prev': '上一页',
@@ -3033,6 +3083,9 @@ const LB_PERIOD_DAYS = { week: 7, day: 1 };
 let lbMode = 'all';
 try { const m = localStorage.getItem('crowdgpt-lb-mode'); if (m === 'week' || m === 'day') lbMode = m; } catch (e) {}
 const lbCache = { all: null, week: null, day: null };   // last good list per mode: switching shows it instantly
+let lbView = 'users';
+let countryAgg = null;
+let countryAggPending = null;
 let lbUnavailable = false;
 
 function escapeHtml(s) {
@@ -3090,6 +3143,103 @@ function buildPaginationHTML(current, totalPages) {
   });
   parts.push(`<button class="lb-page-btn" data-page="${current + 1}" ${current === totalPages ? 'disabled' : ''} aria-label="${escapeHtml(t('contrib.full.pagination.next'))}">→</button>`);
   return parts.join('');
+}
+
+function flagEmoji(iso) {
+  if (!/^[A-Za-z]{2}$/.test(iso)) return '';
+  return String.fromCodePoint(...iso.toUpperCase().split('').map(c => 0x1F1E6 + c.charCodeAt(0) - 65));
+}
+
+function countryLabel(iso) {
+  try {
+    return new Intl.DisplayNames([currentLang || 'en'], { type: 'region' }).of(iso) || iso;
+  } catch (e) {
+    return iso;
+  }
+}
+
+async function loadCountryAgg() {
+  if (countryAgg) return countryAgg;
+  if (countryAggPending) return countryAggPending;
+  const normalize = (d) => {
+    const out = {};
+    if (d && d.by_country) {
+      Object.entries(d.by_country).forEach(([cc, v]) => {
+        out[cc] = { tokens: Number(v.tokens) || 0, users: Number(v.contributors) || 0 };
+      });
+    } else if (d && d.by_alpha2) {
+      Object.entries(d.by_alpha2).forEach(([cc, n]) => {
+        out[cc] = { tokens: 0, users: Number(n) || 0 };
+      });
+    }
+    return out;
+  };
+  countryAggPending = (async () => {
+    let api = null;
+    try {
+      const r = await fetch(API_BASE + '/api/geo?mode=all_time', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (r.ok) api = await r.json();
+    } catch (e) {}
+    if (api && api.by_country && Object.keys(api.by_country).length) return normalize(api);
+    try {
+      const r = await fetch(HF_COUNTRIES_URL, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.by_country && Object.keys(d.by_country).length) return normalize(d);
+      }
+    } catch (e) {}
+    if (api) return normalize(api);
+    return null;
+  })().then(out => { countryAgg = out; countryAggPending = null; return out; })
+     .catch(() => { countryAggPending = null; return null; });
+  return countryAggPending;
+}
+
+async function renderCountryTable() {
+  const body = document.getElementById('lb-country-body');
+  if (!body) return;
+  body.innerHTML = '<tr><td colspan="5" class="empty-state"><span class="loading-dot"></span> Loading...</td></tr>';
+  const agg = await loadCountryAgg();
+  if (!agg) {
+    body.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(t('contrib.mode.unavailable')) + '</td></tr>';
+    return;
+  }
+  const rows = Object.entries(agg).sort((a, b) => b[1].tokens - a[1].tokens || b[1].users - a[1].users);
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="5" class="empty-state">' + escapeHtml(t('contrib.mode.unavailable')) + '</td></tr>';
+    return;
+  }
+  const total = rows.reduce((sum, e) => sum + e[1].tokens, 0) || 1;
+  body.innerHTML = rows.map(([iso, v], i) => `<tr>
+    <td>${i + 1}</td>
+    <td><span class="user-cell"><span class="flag">${flagEmoji(iso)}</span><code>${escapeHtml(iso)}</code> ${escapeHtml(countryLabel(iso))}</span></td>
+    <td class="mono">${v.tokens ? fmtNum(v.tokens) : '—'}</td>
+    <td class="mono">${v.users.toLocaleString()}</td>
+    <td class="mono">${v.tokens ? ((v.tokens / total) * 100).toFixed(1) + '%' : '—'}</td>
+  </tr>`).join('');
+}
+
+function switchLbView(view) {
+  lbView = view === 'countries' ? 'countries' : 'users';
+  document.querySelectorAll('#lb-views .lb-mode-btn').forEach(b => {
+    const on = b.dataset.view === lbView;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const usersWrap = document.getElementById('lb-users-wrap');
+  const countriesWrap = document.getElementById('lb-countries-wrap');
+  const pag = document.getElementById('lb-pagination');
+  const period = document.getElementById('lb-modes');
+  const search = document.querySelector('.lb-search-wrap');
+  const count = document.getElementById('lb-count');
+  if (usersWrap) usersWrap.hidden = lbView !== 'users';
+  if (countriesWrap) countriesWrap.hidden = lbView !== 'countries';
+  if (pag) pag.style.display = lbView === 'users' ? '' : 'none';
+  if (period) period.style.display = lbView === 'users' ? '' : 'none';
+  if (search) search.style.display = lbView === 'users' ? '' : 'none';
+  if (count) count.textContent = '';
+  if (lbView === 'countries') renderCountryTable();
+  else renderLeaderboardTable();
 }
 
 function renderLeaderboardTable() {
@@ -3183,6 +3333,12 @@ function lbSyncModeUI() {
     });
   });
   lbSyncModeUI();
+})();
+
+(function initLeaderboardViewControls() {
+  document.querySelectorAll('#lb-views .lb-mode-btn').forEach(btn => {
+    btn.addEventListener('click', () => switchLbView(btn.dataset.view));
+  });
 })();
 
 // Period rows come from /api/leaderboard/daily with the same fields the table renders
