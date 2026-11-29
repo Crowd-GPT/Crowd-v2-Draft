@@ -23,11 +23,18 @@ from .shard_aggregator import (
 
 class Coordinator:
     def __init__(self, specs: Sequence[ShardSpec], base_bits: Sequence[int], *,
-                 base_revision: str, beta: float = 0.9) -> None:
+                 base_revision: str, beta: float = 0.9,
+                 momentum: str = "ema",
+                 master_dtype: Optional[str] = None) -> None:
         self.base_revision = str(base_revision)
         self.duels = DuelRegistry()
+        # The contract grew two conventions (Nesterov outer steps and an fp32
+        # master) but the coordinating entry point forwarded neither, so a
+        # deployment could not select what it had been told exists.
         self.aggregator = ShardedAggregator(specs, base_bits, beta=beta,
-                                            base_revision=base_revision)
+                                            base_revision=base_revision,
+                                            momentum=momentum,
+                                            master_dtype=master_dtype)
         self.submissions: dict[str, Submission] = {}
         self.round = 0
 
