@@ -2,8 +2,10 @@
 
 This is the object the FastAPI service wraps. It persists submissions, duel
 cases, verdicts, shard results, and manifests in SQLite. It never loads a model
-and never stores delta bytes. Blobs go to the object store (Hugging Face in
-production, memory in tests).
+and never loads a model. The delta bytes themselves go to the object store
+(Hugging Face in production, memory in tests) under the hash that names them,
+so an arbiter can fetch the exact bytes it is asked to judge instead of only
+being told how many bytes there were.
 
 Publishing a round is a read-back, not just a write: the manifest is committed,
 then fetched again *at the revision the commit returned* and compared with what
@@ -20,7 +22,7 @@ from typing import Mapping, Optional
 from .crosscheck import CrossCheckError, majority_hash
 from .duel import DuelPending, DuelVerdict
 from .duel_registry import DuelCase, DuelRegistry
-from .hf_store import (ObjectStore, StoreError, duel_key,
+from .hf_store import (ObjectStore, StoreError, delta_key, duel_key,
                        manifest_key, round_prefix)
 from .protocol import (
     RoundManifest,
@@ -48,10 +50,60 @@ class CoordinatorState:
             self.duels.load_record(record)
 
     # ---- submissions ----------------------------------------------------
-    def submit(self, submission: Submission) -> Submission:
+    def submit(self, submission: Submission, *, payload: Optional[bytes] = None) -> Submission:
+        """Record a submission, and its bytes when the caller has them.
+
+        ``payload`` is optional so a metadata-only path keeps working, but a
+        submission with no stored bytes cannot be arbitrated: the duel is then
+        structural rather than material. When bytes are supplied they have to
+        be exactly ``delta_bytes`` long and hash to ``delta_hash``.
+        """
         submission.validate()
+        # Blob first: a rejected payload must not leave a submission that
+        # claims bytes nobody can fetch.
+        if payload is not None:
+            self.put_delta(submission.round, submission.delta_hash, payload,
+                           expected_bytes=submission.delta_bytes)
         self.store.put_submission(submission)
         return submission
+
+    # ---- delta blobs ----------------------------------------------------
+    def put_delta(self, round_no: int, delta_hash: str, payload: bytes, *,
+                  expected_bytes: Optional[int] = None) -> dict:
+        """Store canonical delta bytes under the hash that names them.
+
+        Rejecting a mismatch here is the whole point: a blob whose content does
+        not hash to its key is worse than a missing blob, because a reader would
+        trust it.
+        """
+        import hashlib
+        if not isinstance(payload, (bytes, bytearray)):
+            raise StoreError("delta payload must be bytes")
+        if hashlib.sha256(payload).hexdigest() != delta_hash:
+            raise StoreError(
+                f"delta bytes do not hash to {delta_hash[:12]}...")
+        if expected_bytes is not None and len(payload) != int(expected_bytes):
+            raise StoreError(
+                f"delta is {len(payload)} bytes but the submission declared "
+                f"{expected_bytes}")
+        return self.object_store.put_bytes(
+            delta_key(int(round_no), delta_hash), bytes(payload),
+            message=f"v2 round {round_no} delta {delta_hash[:12]}")
+
+    def fetch_delta(self, round_no: int, delta_hash: str) -> bytes:
+        """Read delta bytes back, and refuse a blob that no longer matches."""
+        import hashlib
+        data = self.object_store.get_bytes(delta_key(int(round_no), delta_hash))
+        if hashlib.sha256(data).hexdigest() != delta_hash:
+            raise StoreError(
+                f"stored delta for {delta_hash[:12]} does not match its hash")
+        return data
+
+    def duel_payloads(self, duel_id: str) -> dict:
+        """Both sides' bytes, so an arbiter judges data rather than a claim."""
+        case = self.duels.get(duel_id=duel_id)
+        return {"a": self.fetch_delta(case.round, case.delta_a),
+                "b": self.fetch_delta(case.round, case.delta_b)}
 
     def get_submission(self, delta_hash: str) -> Optional[Submission]:
         return self.store.get_submission(delta_hash)
