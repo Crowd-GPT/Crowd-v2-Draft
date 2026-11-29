@@ -4,16 +4,24 @@ This is the object the FastAPI service wraps. It persists submissions, duel
 cases, verdicts, shard results, and manifests in SQLite. It never loads a model
 and never stores delta bytes. Blobs go to the object store (Hugging Face in
 production, memory in tests).
+
+Publishing a round is a read-back, not just a write: the manifest is committed,
+then fetched again *at the revision the commit returned* and compared with what
+the database holds. A store that overwrites a file at head, a truncated upload,
+or a client reading a mutable branch instead of the pinned commit all show up
+here instead of in a merge three rounds later.
 """
 from __future__ import annotations
 
+import json
 import time
 from typing import Mapping, Optional
 
 from .crosscheck import CrossCheckError, majority_hash
 from .duel import DuelPending, DuelVerdict
 from .duel_registry import DuelCase, DuelRegistry
-from .hf_store import ObjectStore, duel_key, manifest_key
+from .hf_store import (ObjectStore, StoreError, duel_key,
+                       manifest_key, round_prefix)
 from .protocol import (
     RoundManifest,
     ShardResult,
@@ -115,7 +123,8 @@ class CoordinatorState:
     # ---- manifests ------------------------------------------------------
     def publish_manifest(self, *, round_no: int, base_hash: str, eval_hash: str,
                          deadline: Optional[float] = None,
-                         tracks: Optional[tuple[str, ...]] = None) -> dict:
+                         tracks: Optional[tuple[str, ...]] = None,
+                         verify: bool = True) -> dict:
         subs = self.store.list_submissions(round_no)
         if not subs:
             raise ValueError("cannot publish a round with no submissions")
@@ -138,11 +147,60 @@ class CoordinatorState:
         commit = self.object_store.commit_batch(files, message=f"v2 round {round_no}")
         revision = str(commit.get("revision") or "")
         self.store.put_manifest(manifest, revision)
-        return {"manifest": manifest.as_dict(), "revision": revision,
-                "keys": sorted(files)}
+        out = {"manifest": manifest.as_dict(), "revision": revision,
+               "keys": sorted(files)}
+        if verify:
+            checked = self.verify_round(round_no, revision=revision)
+            if not checked["ok"]:
+                raise StoreError(
+                    f"round {round_no} did not read back from {revision}: "
+                    f"content match={checked['content_match']} "
+                    f"missing={checked['missing']}")
+            out["verified"] = checked
+        return out
 
     def manifest(self, round_no: int) -> Optional[dict]:
         return self.store.get_manifest(round_no)
+
+    def verify_round(self, round_no: int, *,
+                     revision: Optional[str] = None) -> dict:
+        """Re-read a published round at its pinned revision and check it.
+
+        The revision is the one recorded when the round was committed, never the
+        store's default branch: reading a mutable head is exactly the failure
+        this exists to catch. Returns a report instead of raising so an auditor
+        can collect mismatches across rounds.
+        """
+        stored = self.store.get_manifest(round_no)
+        if stored is None:
+            raise KeyError(f"no manifest for round {round_no}")
+        payload = dict(stored)
+        pinned = str(revision or payload.pop("revision", "") or "")
+        if not pinned:
+            raise StoreError(f"round {round_no} has no pinned store revision")
+        local = RoundManifest(**{k: v for k, v in payload.items() if k != "revision"})
+        blob = self.object_store.get_bytes(manifest_key(round_no), revision=pinned)
+        try:
+            remote = RoundManifest(**json.loads(blob.decode("utf-8")))
+            remote.validate()
+        except (ValueError, TypeError) as exc:
+            raise StoreError(
+                f"round {round_no} manifest at {pinned} is unreadable: {exc}") from exc
+        content_match = canonical_json(remote.as_dict()) == canonical_json(local.as_dict())
+        present = set(self.object_store.list(round_prefix(round_no), revision=pinned))
+        expected = {manifest_key(round_no)}
+        for case in self.duels.cases(round_no):
+            # Only duels that existed when the manifest was written were part of
+            # that commit; a duel opened later belongs to a later publication.
+            if case.created_at <= local.created_at:
+                expected.add(duel_key(round_no, case.duel_id))
+        missing = sorted(expected - present)
+        return {"round": int(round_no), "revision": pinned,
+                "ok": content_match and not missing,
+                "content_match": content_match,
+                "content_hash": remote.content_hash(),
+                "expected_hash": local.content_hash(),
+                "files": len(present), "missing": missing}
 
     # ---- status ---------------------------------------------------------
     def status(self, round_no: int) -> dict:

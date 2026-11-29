@@ -70,33 +70,56 @@ def adapter_key(segment: str, filename: str = "adapter.safetensors") -> str:
 
 # ---- in-memory reference -------------------------------------------------
 class MemoryObjectStore:
-    """Reference store for tests and local development."""
+    """Reference store with git-like revision history.
+
+    Revisions are the load-bearing part of the v2 storage story: a round
+    manifest names the commit it was built from, and every client fetches the
+    round's files *at that commit*. A reference store that answers any revision
+    with "whatever is at head right now" cannot express that rule, so a test
+    written against it passes whether or not the rule is implemented. Each
+    write here appends an immutable snapshot; reads resolve the named revision,
+    and an unknown revision raises instead of quietly serving head.
+    """
 
     def __init__(self) -> None:
         self._data: dict[str, bytes] = {}
+        self._history: dict[str, dict[str, bytes]] = {}
         self._rev = 0
 
     def _next(self) -> str:
         self._rev += 1
-        return f"mem-{self._rev}"
+        revision = f"mem-{self._rev}"
+        self._history[revision] = dict(self._data)
+        return revision
+
+    def _snapshot(self, revision: Optional[str]) -> dict[str, bytes]:
+        if revision is None:
+            return self._data
+        key = str(revision)
+        if key in self._history:
+            return self._history[key]
+        known = ", ".join(sorted(self._history)) or "none"
+        raise StoreError(f"unknown revision {key} (known: {known})")
 
     def put_bytes(self, key: str, data: bytes, *, message: Optional[str] = None) -> dict:
         self._data[key] = bytes(data)
         return {"key": key, "revision": self._next()}
 
     def get_bytes(self, key: str, *, revision: Optional[str] = None) -> bytes:
-        if key not in self._data:
-            raise StoreError(f"missing key {key}")
-        return self._data[key]
+        snapshot = self._snapshot(revision)
+        if key not in snapshot:
+            raise StoreError(f"missing key {key} at {revision or 'head'}")
+        return snapshot[key]
 
     def exists(self, key: str, *, revision: Optional[str] = None) -> bool:
-        return key in self._data
+        return key in self._snapshot(revision)
 
     def url(self, key: str, *, revision: Optional[str] = None) -> str:
-        return f"memory://{key}"
+        self._snapshot(revision)
+        return f"memory://{revision or 'head'}/{key}"
 
     def list(self, prefix: str = "", *, revision: Optional[str] = None) -> list[str]:
-        return sorted(k for k in self._data if k.startswith(prefix))
+        return sorted(k for k in self._snapshot(revision) if k.startswith(prefix))
 
     def delete(self, key: str, *, message: Optional[str] = None) -> dict:
         self._data.pop(key, None)
