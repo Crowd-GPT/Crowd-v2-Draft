@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
+from .eval_record import verify_attestation_records
 from .gate import GateVerdict
 from .protocol import ProtocolError, digest_of
 
@@ -93,7 +94,8 @@ def legacy_root(record: Mapping[str, Any]) -> Optional[str]:
 
 
 def verify_attestation(record: Mapping[str, Any], *,
-                       allow_unattested: bool = False) -> str:
+                       allow_unattested: bool = False,
+                       records: Optional[Mapping[str, Any]] = None) -> str:
     """Check a shard record's gate evidence and return the derived state.
 
     Raises :class:`AttestationError` naming the delta or field that does not
@@ -136,6 +138,12 @@ def verify_attestation(record: Mapping[str, Any], *,
                             gate_state=state, verdicts=verdicts)
     if root != record["verdict_root"]:
         raise AttestationError("verdict_root does not commit to these verdicts")
+    if records is not None:
+        # Without this the verdicts are consistent with themselves and with
+        # nothing else: each names an eval_hash no one can open. With it, every
+        # verdict has to be backed by a record whose hash matches and whose
+        # arithmetic reproduces the claim.
+        verify_attestation_records(verdicts, records)
     return derived
 
 

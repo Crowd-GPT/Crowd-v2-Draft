@@ -79,10 +79,14 @@ def judge_delta(delta_hash: str, base_windows: Sequence[float],
             eval_hash=str(eval_hash), windows=int(windows), measured=bool(measured),
         )
 
+    # A verdict that could not be measured makes no gain claim, so it carries
+    # 0.0 rather than NaN. NaN is not valid JSON, is not equal to itself, and
+    # therefore cannot survive a round trip through a signed record: a peer
+    # re-hashing the published verdict would get a different digest.
     if len(base) != len(cand):
-        return verdict(False, "window_mismatch", float("nan"), float(floor), False)
+        return verdict(False, "window_mismatch", 0.0, float(floor), False)
     if windows < max(1, int(min_windows)):
-        return verdict(False, "unmeasured", float("nan"), float(floor), False)
+        return verdict(False, "unmeasured", 0.0, float(floor), False)
 
     margin, gain = paired_margin(base, cand, sigmas=sigmas, floor=floor,
                                  bf16_band=bf16_band)
