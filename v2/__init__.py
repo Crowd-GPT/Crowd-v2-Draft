@@ -30,6 +30,7 @@ from .determinism import (  # noqa: F401
     quantize,
     weighted_mean,
 )
+from .master_state import MasterState  # noqa: F401
 from .crosscheck import CrossCheckError, majority_hash, majority_verdict, three_way  # noqa: F401
 from .duel import (  # noqa: F401
     DuelError,

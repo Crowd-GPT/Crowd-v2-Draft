@@ -17,6 +17,7 @@ from typing import Optional, Sequence
 
 from .determinism import (DeterminismError, apply_delta, ema, hash_bits,
                           nesterov_step, weighted_mean)
+from .master_state import MasterState
 from .duel_registry import DuelRegistry
 from .protocol import ShardResult, digest_of
 
@@ -85,7 +86,8 @@ class ShardAggregator:
                  beta: float = 0.9, base_revision: str = "",
                  total_size: Optional[int] = None,
                  aggregator_id: str = "shard",
-                 momentum: str = "ema") -> None:
+                 momentum: str = "ema",
+                 master_dtype: Optional[str] = None) -> None:
         self.spec = spec.validate()
         self.total_size = int(total_size) if total_size is not None else spec.param_end
         if self.total_size < spec.param_end:
@@ -99,8 +101,13 @@ class ShardAggregator:
             raise ShardError("base_revision must be non-empty")
         if momentum not in {"ema", "nesterov"}:
             raise ShardError("momentum must be 'ema' or 'nesterov'")
+        if master_dtype is not None and master_dtype not in {"float32", "float64"}:
+            raise ShardError("master_dtype must be None, 'float32' or 'float64'")
         self.beta = float(beta)
         self.momentum = momentum
+        self.master_dtype = master_dtype
+        self._master: Optional[MasterState] = (
+            MasterState(self.base_bits, dtype=master_dtype) if master_dtype else None)
         self.prev_mean_bits: Optional[tuple[int, ...]] = None
         self.base_revision = str(base_revision)
         self.aggregator_id = str(aggregator_id)
@@ -162,7 +169,12 @@ class ShardAggregator:
             prev = self.prev_mean_bits
             step = mean if prev is None else nesterov_step(mean, prev, self.beta)
             self.prev_mean_bits = tuple(mean)
-        self.base_bits = apply_delta(self.base_bits, step)
+        if self._master is None:
+            self.base_bits = apply_delta(self.base_bits, step)
+        else:
+            # The published bf16 state is derived from an exact accumulator, so
+            # a step smaller than half an ulp accumulates instead of vanishing.
+            self.base_bits = self._master.apply(step)
         self.round = max(self.round, int(round_no))
         merged = sorted(d.delta_hash for d in allowed)
         result = ShardResult(
@@ -186,7 +198,8 @@ class ShardAggregator:
 class ShardedAggregator:
     def __init__(self, specs: Sequence[ShardSpec], base_bits: Sequence[int], *,
                  beta: float = 0.9, base_revision: str = "",
-                 aggregator_id: str = "shard") -> None:
+                 aggregator_id: str = "shard", momentum: str = "ema",
+                 master_dtype: Optional[str] = None) -> None:
         self.specs = [s.validate() for s in specs]
         total = sum(s.size for s in self.specs)
         self.base_bits = tuple(int(b) for b in base_bits)
@@ -201,7 +214,8 @@ class ShardedAggregator:
             self.shards.append(ShardAggregator(
                 spec, self.base_bits[spec.param_start:spec.param_end],
                 beta=beta, base_revision=base_revision, total_size=total,
-                aggregator_id=aggregator_id))
+                aggregator_id=aggregator_id, momentum=momentum,
+                master_dtype=master_dtype))
             offset = spec.param_end
 
     def apply_round(self, deltas: Sequence[DeltaProposal], round_no: int, *,
