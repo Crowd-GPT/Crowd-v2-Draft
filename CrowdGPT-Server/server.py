@@ -1412,6 +1412,35 @@ def _record_user_country(client_key: str, cc: str, ip: str = ""):
             }
     _schedule_country_save()
 
+
+def _country_for_user(uid: Optional[str]) -> Optional[str]:
+    """ISO-3166 alpha-2 for a registered user, from the persisted country store."""
+    if not uid: return None
+    with user_countries_lock:
+        return (user_countries.get(f"user:{uid}") or {}).get("country")
+
+
+def compute_country_aggregate() -> Dict[str, Dict[str, int]]:
+    """All-time contributors and tokens per ISO-3166 alpha-2 country."""
+    with user_countries_lock:
+        snapshot = dict(user_countries)
+    with users_lock:
+        totals = {uid: int((u.get("stats") or {}).get("totalTokens", 0) or 0)
+                  for uid, u in users_db["users"].items()}
+        hidden = {uid for uid, u in users_db["users"].items() if u.get("hide_country")}
+    by_country: Dict[str, Dict[str, int]] = {}
+    for cid, entry in snapshot.items():
+        cc = entry.get("country")
+        uid = _user_id_from_key(cid)
+        if not cc or uid in hidden:
+            continue
+        row = by_country.setdefault(cc, {"contributors": 0, "tokens": 0})
+        row["contributors"] += 1
+        if uid:
+            row["tokens"] += totals.get(uid, 0)
+    return by_country
+
+
 def get_client_country(request: Request) -> Optional[str]:
     """Prefer cf-ipcountry when the peer is trusted.
     Fall back to IP-based lookup so this works even without Cloudflare."""
@@ -3003,8 +3032,13 @@ def update_and_save_status(push_hf: bool = True):
             "totalSteps": u["stats"].get("totalSteps", 0),
             "trustScore": compute_trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+            "country": _country_for_user(u["uuid"]),
             "power": bool(u.get("power", False))} for u in users_db["users"].values()]
     leaderboard_sorted = sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
+    countries_by = compute_country_aggregate()
+    countries_data = {"generatedAt": datetime.now(timezone.utc).isoformat(),
+                      "by_country": dict(sorted(countries_by.items(),
+                                                key=lambda kv: (-kv[1]["tokens"], -kv[1]["contributors"], kv[0])))}
     with pool_lock:
         mm_snapshot = {"poolSize": MATCHMAKING["POOL_SIZE"], "activePools": len(pools),
             "formingPools": sum(1 for p in pools.values() if p["status"] == "forming"),
@@ -3028,6 +3062,7 @@ def update_and_save_status(push_hf: bool = True):
     try:
         with open(BASE_DIR / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
         with open(BASE_DIR / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+        with open(BASE_DIR / "countries.json", 'w', encoding='utf-8') as f: json.dump(countries_data, f, indent=2)
     except Exception as e: log.error(f"❌ Failed to save json files: {e}")
     PUB.export_static()
     if not (push_hf and HF_ENABLED): return
@@ -3038,6 +3073,7 @@ def update_and_save_status(push_hf: bool = True):
         temp_dir = Path(tempfile.mkdtemp(prefix="hf_status_", dir=str(BASE_DIR)))
         with open(temp_dir / "status.json", 'w', encoding='utf-8') as f: json.dump(status_data, f, indent=2)
         with open(temp_dir / "leaderboard.json", 'w', encoding='utf-8') as f: json.dump(leaderboard_sorted, f, indent=2)
+        with open(temp_dir / "countries.json", 'w', encoding='utf-8') as f: json.dump(countries_data, f, indent=2)
         def fmt(n):
             if n >= 1e12: return f"{n/1e12:.1f}T"
             if n >= 1e9: return f"{n/1e9:.1f}B"
@@ -3049,12 +3085,13 @@ def update_and_save_status(push_hf: bool = True):
         operations = [
             CommitOperationAdd(path_in_repo="status.json", path_or_fileobj=str(temp_dir / "status.json")),
             CommitOperationAdd(path_in_repo="leaderboard.json", path_or_fileobj=str(temp_dir / "leaderboard.json")),
+            CommitOperationAdd(path_in_repo="countries.json", path_or_fileobj=str(temp_dir / "countries.json")),
             CommitOperationAdd(path_in_repo="badge_tokens.json", path_or_fileobj=str(temp_dir / "badge_tokens.json")),
         ]
         operations += PUB.hf_operations(temp_dir, CommitOperationAdd)
         api.create_commit(repo_id=HF_REPO_ID, repo_type="model", operations=operations,
             commit_message=f"chore: update stats ({badge_data['message']} tokens)")
-        log.info("✅ Uploaded status/leaderboard/badge to HF")
+        log.info("✅ Uploaded status/leaderboard/countries/badge to HF")
     except Exception as e: log.error(f"❌ HF status upload failed: {e}")
     finally:
         if temp_dir is not None and temp_dir.exists(): shutil.rmtree(temp_dir, ignore_errors=True)
@@ -4587,11 +4624,8 @@ def api_geo(mode: str = "active"):
     alpha_counts: Dict[str, int] = {}
 
     if mode == "all_time":
-        with user_countries_lock:
-            for entry in user_countries.values():
-                cc = entry.get("country")
-                if cc:
-                    alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
+        by_country = compute_country_aggregate()
+        alpha_counts = {cc: row["contributors"] for cc, row in by_country.items()}
     else:
         if mode == "active":
             keys = [ck for ck, ts in list(active_clients.items())
@@ -4604,6 +4638,8 @@ def api_geo(mode: str = "active"):
             cc = (client_hardware.get(ck) or {}).get("country")
             if cc:
                 alpha_counts[cc] = alpha_counts.get(cc, 0) + 1
+        by_country = {cc: {"contributors": n, "tokens": 0}
+                      for cc, n in alpha_counts.items()}
 
     numeric_counts: Dict[str, int] = {}
     for cc, n in alpha_counts.items():
@@ -4617,6 +4653,8 @@ def api_geo(mode: str = "active"):
         "total": sum(alpha_counts.values()),
         "by_alpha2":  dict(sorted(alpha_counts.items(),  key=lambda kv: (-kv[1], kv[0]))),
         "by_numeric": dict(sorted(numeric_counts.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_country": dict(sorted(by_country.items(),
+                                  key=lambda kv: (-kv[1]["tokens"], -kv[1]["contributors"], kv[0]))),
         "generatedAt": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -5916,6 +5954,7 @@ def get_reported_leaderboard():
                     "totalSteps": u["stats"].get("totalSteps", 0),
                     "trustScore": compute_trust_score(u["stats"]),
                     "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+                    "country": _country_for_user(u["uuid"]),
                     "power": bool(u.get("power", False))}
                    for u in users_db["users"].values()]
     entries.sort(key=lambda x: x["totalTokens"], reverse=True)
@@ -5937,6 +5976,7 @@ def get_leaderboard():
             "totalSteps": u["stats"].get("totalSteps", 0),
             "trustScore": compute_trust_score(u["stats"]),
             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+            "country": _country_for_user(u["uuid"]),
             "power": bool(u.get("power", False))} for u in users_db["users"].values()]
     return sorted(users_list, key=lambda x: x["totalTokens"], reverse=True)
 
@@ -5961,7 +6001,8 @@ def get_daily_leaderboard(date: str = "", days: int = 1, limit: int = 100):
             if t > 0:
                 rows.append({"uuid": u["uuid"], "username": u["username"], "tokens": t, "steps": st,
                              "submissions": sub, "trustScore": compute_trust_score(u["stats"]),
-                             "byzantineFlags": u["stats"].get("byzantine_flags", 0), "power": bool(u.get("power", False))})
+                             "byzantineFlags": u["stats"].get("byzantine_flags", 0),
+                             "country": _country_for_user(u["uuid"]), "power": bool(u.get("power", False))})
     rows.sort(key=lambda r: r["tokens"], reverse=True)
     total = sum(r["tokens"] for r in rows)
     for i, r in enumerate(rows): r["rank"] = i + 1
