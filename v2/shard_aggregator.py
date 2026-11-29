@@ -15,7 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
-from .determinism import DeterminismError, apply_delta, ema, hash_bits, weighted_mean
+from .determinism import (DeterminismError, apply_delta, ema, hash_bits,
+                          nesterov_step, weighted_mean)
 from .duel_registry import DuelRegistry
 from .protocol import ShardResult, digest_of
 
@@ -83,7 +84,8 @@ class ShardAggregator:
     def __init__(self, spec: ShardSpec, base_bits: Sequence[int], *,
                  beta: float = 0.9, base_revision: str = "",
                  total_size: Optional[int] = None,
-                 aggregator_id: str = "shard") -> None:
+                 aggregator_id: str = "shard",
+                 momentum: str = "ema") -> None:
         self.spec = spec.validate()
         self.total_size = int(total_size) if total_size is not None else spec.param_end
         if self.total_size < spec.param_end:
@@ -95,7 +97,11 @@ class ShardAggregator:
             raise ShardError("beta must be in [0, 1]")
         if not base_revision:
             raise ShardError("base_revision must be non-empty")
+        if momentum not in {"ema", "nesterov"}:
+            raise ShardError("momentum must be 'ema' or 'nesterov'")
         self.beta = float(beta)
+        self.momentum = momentum
+        self.prev_mean_bits: Optional[tuple[int, ...]] = None
         self.base_revision = str(base_revision)
         self.aggregator_id = str(aggregator_id)
         self.running_bits: Optional[tuple[int, ...]] = None
@@ -145,12 +151,18 @@ class ShardAggregator:
         slices = [d.bits[self.spec.param_start:self.spec.param_end] for d in allowed]
         weights = [int(d.weight) for d in allowed]
         mean = weighted_mean(slices, weights)
-        # The first observed round initializes the running mean. Starting from
-        # bf16 zero and applying (1 - beta) would silently shrink the first
-        # update by a factor of ten.
-        self.running_bits = mean if self.running_bits is None else ema(
-            self.running_bits, mean, self.beta)
-        self.base_bits = apply_delta(self.base_bits, self.running_bits)
+        # The first observed round takes the mean whole in both conventions.
+        # Starting from bf16 zero and applying (1 - beta) would silently shrink
+        # the first update by a factor of ten.
+        if self.momentum == "ema":
+            self.running_bits = mean if self.running_bits is None else ema(
+                self.running_bits, mean, self.beta)
+            step = self.running_bits
+        else:
+            prev = self.prev_mean_bits
+            step = mean if prev is None else nesterov_step(mean, prev, self.beta)
+            self.prev_mean_bits = tuple(mean)
+        self.base_bits = apply_delta(self.base_bits, step)
         self.round = max(self.round, int(round_no))
         merged = sorted(d.delta_hash for d in allowed)
         result = ShardResult(
