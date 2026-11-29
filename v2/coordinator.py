@@ -6,7 +6,7 @@ held by an unresolved duel.
 """
 from __future__ import annotations
 
-from typing import Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from .determinism import hash_bits
 from .duel import DuelVerdict
@@ -69,9 +69,12 @@ class Coordinator:
 
     # ---- merge ----------------------------------------------------------
     def merge(self, deltas: Sequence[DeltaProposal], round_no: int, *,
-              gate_state: str = "measured") -> MergeReport:
+              gate_state: Optional[str] = None,
+              verdicts: Optional[Mapping[str, Mapping[str, Any]]] = None
+              ) -> MergeReport:
         return self.aggregator.apply_round(deltas, round_no, duels=self.duels,
-                                           gate_state=gate_state)
+                                           gate_state=gate_state,
+                                           verdicts=verdicts)
 
     # ---- verification ---------------------------------------------------
     def shard_manifest(self, round_no: Optional[int] = None) -> ShardManifest:
