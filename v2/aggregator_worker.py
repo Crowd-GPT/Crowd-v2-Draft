@@ -11,6 +11,7 @@ from typing import Callable, Mapping, Optional, Sequence, Union
 
 from .determinism import hash_bits
 from .duel_registry import DuelRegistry
+from .governor import Governor
 from .gate import GateVerdict
 from .hf_store import ObjectStore, shard_result_key
 from .protocol import canonical_json
@@ -52,12 +53,19 @@ class ShardWorker:
 
     def run_round(self, proposals: Sequence[DeltaProposal], round_no: int, *,
                   gate: GateSource, duels: Optional[DuelRegistry] = None,
-                  gate_state: Optional[str] = None) -> dict:
+                  gate_state: Optional[str] = None,
+                  governor: Optional[Governor] = None) -> dict:
         verdicts: dict[str, dict] = {}
         accepted: list[DeltaProposal] = []
         rejected: list[str] = []
         for proposal in proposals:
-            verdict = self._gate(proposal, gate)
+            # Gating is the CPU-heavy part of a round, so it is paced per
+            # delta; the verdicts themselves do not depend on the schedule.
+            if governor is not None:
+                with governor.pace():
+                    verdict = self._gate(proposal, gate)
+            else:
+                verdict = self._gate(proposal, gate)
             verdicts[proposal.delta_hash] = verdict.as_record()
             if verdict.accepted:
                 accepted.append(proposal)
@@ -70,9 +78,17 @@ class ShardWorker:
                         if p.delta_hash not in blocked and p.delta_hash not in losers)
         # The verdicts the gate just produced are published with the result, so
         # the record supports its gate state instead of asserting it.
-        result = self.aggregator.apply_round(
-            accepted, round_no, duels=duels, gate_state=gate_state,
-            verdicts=verdicts)
+        if governor is None:
+            result = self.aggregator.apply_round(
+                accepted, round_no, duels=duels, gate_state=gate_state,
+                verdicts=verdicts)
+        else:
+            # The merge is one unit; a single-shard worker has no inner loop
+            # to pace between, so the governor brackets the whole call.
+            with governor.pace():
+                result = self.aggregator.apply_round(
+                    accepted, round_no, duels=duels, gate_state=gate_state,
+                    verdicts=verdicts)
         key = shard_result_key(round_no, self.aggregator.spec.shard_id,
                                self.aggregator_id)
         record = dict(result.as_dict())
