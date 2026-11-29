@@ -40,6 +40,7 @@ BENCHES: tuple[str, ...] = (
     "v2.bench_shard_momentum",
     "v2.bench_merkle_shard",
     "v2.bench_pipeline",
+    "v2.bench_universal",
     "v2.bench_governor",
     "v2.bench_eval_rotation",
     "v2.bench_gate_attestation",
